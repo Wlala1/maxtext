@@ -34,6 +34,7 @@ Sections (in dependency order):
 from collections.abc import Callable
 from collections.abc import Sequence
 import dataclasses
+import functools
 import math
 from typing import Any
 
