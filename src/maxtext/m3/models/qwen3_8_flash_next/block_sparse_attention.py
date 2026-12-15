@@ -169,12 +169,38 @@ def flash_block_sparse_attention(
     attention_mask: jax.Array | None = None,
     segment_ids: jax.Array | None = None,
     doc_start: jax.Array | None = None,
+    output_gate: jax.Array | None = None,
+    precomputed_bitmap: tuple[jax.Array, jax.Array] | None = None,
     block_q: int | None = None,
     block_kv: int | None = None,
     sharding: Sharding | None = None,
     kv_sharded_on_length: bool = False,
+    kernel: str = "jax",
 ) -> jax.Array:
   """Runs tiled online-softmax FlashAttention with a packed 32-bit block bitmap and LSE custom_vjp."""
+  if kernel == "pallas":
+    from maxtext.m3.models.qwen3_8_flash_next import qsa_pallas  # pylint: disable=g-import-not-at-top
+
+    return qsa_pallas.flash_block_sparse_attention_pallas(
+        query_states,
+        key_states,
+        value_states,
+        selected_block_indices,
+        compress_ratio=compress_ratio,
+        attention_mask=attention_mask,
+        segment_ids=segment_ids,
+        doc_start=doc_start,
+        output_gate=output_gate,
+        precomputed_bitmap=precomputed_bitmap,
+        block_q=block_q,
+        block_kv=block_kv,
+        sharding=sharding,
+        kv_sharded_on_length=kv_sharded_on_length,
+    )
+  if kernel != "jax":
+    raise ValueError(f"Expected QSA block-sparse kernel in ('jax', 'pallas'), got {kernel!r}.")
+  if output_gate is not None:
+    raise ValueError("output_gate fusion is only supported when kernel='pallas'.")
   b, s, h_q, d = query_states.shape
   c = compress_ratio
   num_blocks = max(1, s // c)

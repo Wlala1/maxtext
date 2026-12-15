@@ -682,7 +682,7 @@ def compute_dhu_recurrence_wfree(
   return bdv, b_dvb, dh_new
 
 
-@partial(jax.jit, static_argnames=["scale", "precision"])
+@partial(jax.jit, static_argnames=["scale", "precision", "return_do_vn"])
 def compute_wy_backward(
     bdo,
     bdv,
@@ -702,8 +702,10 @@ def compute_wy_backward(
     g_exp_last=None,
     g_exp_decay=None,
     same_doc=None,
+    return_do_vn: bool = False,
 ):
   BT = bdo.shape[1]
+  K = bh.shape[1]
   bh_t = bh.transpose(0, 2, 1)
   dk_acc = jnp.matmul(bvn, dh.transpose(0, 2, 1), precision=precision, preferred_element_type=jnp.float32)
   if b_dvb is None:
@@ -712,17 +714,32 @@ def compute_wy_backward(
         bA_t, bdv, precision=precision, preferred_element_type=jnp.float32
     )
   db_acc = (b_dvb * bv).sum(axis=2)
-  # One packed multiply against h^T gives both state-side gradients.
-  # dkgb = A^T dw = -A^T dv h^T = -b_dvb h^T, so neither b_dw = -dv h^T nor the
-  # A^T @ b_dw multiply is needed.
-  qk_h = jnp.matmul(
-      jnp.concatenate([bdo, b_dvb], axis=1),
-      bh_t,
-      precision=precision,
-      preferred_element_type=jnp.float32,
-  )  # [MB, 2BT, K]
-  dq_acc = qk_h[:, :BT] * scale
-  dkgb = -qk_h[:, BT:]
+  # Pack [bdo; b_dvb] @ [bh^T, bvn^T] into a single [MB, 2*BT, V] @ [MB, V, K+BT]
+  # matmul when return_do_vn=True (at BT=128, K=V=128 this is [MB,256,128]@[MB,128,256],
+  # saturating 100% of TPU v7x's 256x256 MXU while fusing 3 separate matmuls).
+  bvn_t = bvn.transpose(0, 2, 1)
+  if return_do_vn:
+    big_out = jnp.matmul(
+        jnp.concatenate([bdo, b_dvb], axis=1),
+        jnp.concatenate([bh_t, bvn_t], axis=2),
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    )  # [MB, 2BT, K + BT]
+    dq_acc = big_out[:, :BT, :K] * scale
+    dkgb = -big_out[:, BT:, :K]
+    do_vn_dot = big_out[:, :BT, K:]
+    dAkk_raw = big_out[:, BT:, K:]
+  else:
+    qk_h = jnp.matmul(
+        jnp.concatenate([bdo, b_dvb], axis=1),
+        bh_t,
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    )  # [MB, 2BT, K]
+    dq_acc = qk_h[:, :BT] * scale
+    dkgb = -qk_h[:, BT:]
+    do_vn_dot = None
+    dAkk_raw = None
 
   if g_exp is None:
     g_exp = jnp.exp2(bg)
@@ -745,23 +762,21 @@ def compute_wy_backward(
   dg_acc = (bq * dq_acc - kdk + m_last[None, :, None] * b_dgk[:, None, :] + kg_local * dkgb * bb[:, :, None])
   dk_acc = dk_acc + dkgb * gb
 
-  # dAkk in one multiply. With dA = du (v*beta)^T
-  # + dw (k*beta*g)^T, u = A v_beta, w = A k_beta_g, dw = -dv h^T and
-  # v_new = u - w h:  A^T dA A^T = (A^T dv) (u - w h)^T = b_dvb v_new^T.
-  # The strict-lower mask on dA can be dropped because A^T is unit upper
-  # triangular, so A^T (upper part) A^T has no strict-lower entries.
   row_l = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=0)
   col_l = jax.lax.broadcasted_iota(jnp.int32, (BT, BT), dimension=1)
   m_lower = row_l > col_l
   if same_doc is not None:
     m_lower = m_lower & same_doc
-  dAkk_local = jnp.matmul(
-      b_dvb,
-      bvn.transpose(0, 2, 1),
-      precision=precision,
-      preferred_element_type=jnp.float32,
-  )
-  dAkk_local = jnp.where(m_lower[None, :, :], -dAkk_local, 0.0)
+  if dAkk_raw is None:
+    dAkk_raw = jnp.matmul(
+        b_dvb,
+        bvn_t,
+        precision=precision,
+        preferred_element_type=jnp.float32,
+    )
+  dAkk_local = jnp.where(m_lower[None, :, :], -dAkk_raw, 0.0)
+  if return_do_vn:
+    return dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local, do_vn_dot
   return dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local
 
 
@@ -1709,14 +1724,10 @@ def _fused_dhu_wy_intra_cumsum_kernel(
     if gqa_repeats > 1:
       qk_dot = jnp.repeat(qk_dot, gqa_repeats, axis=0)
     bAqk = qk_dot * decay_mat * scale
-    do_vn_dot = jax.lax.dot_general(
-        bdo,
-        bvn,
-        (((2,), (2,)), ((0,), (0,))),
-        precision=precision,
-        preferred_element_type=jnp.float32,
-    )
-    bdAqk = jnp.where(m_causal[None, :, :], do_vn_dot * scale, 0.0)
+    # Defer do_vn_dot = bdo @ bvn^T into compute_wy_backward so [bdo; b_dvb] @ [bh^T, bvn^T]
+    # runs as a single 256x256-aligned MXU matmul (0 extra VMEM, bit-exact).
+    _defer_do_vn = True
+    bdAqk = None
     bdv0 = jax.lax.dot_general(
         bAqk,
         bdo,
@@ -1724,9 +1735,11 @@ def _fused_dhu_wy_intra_cumsum_kernel(
         precision=precision,
         preferred_element_type=jnp.float32,
     )
+  else:
+    _defer_do_vn = False
 
   # --- dhu reverse recurrence ---
-  assert bdv0 is not None and bdAqk is not None
+  assert bdv0 is not None
   if bw is None:
     # w-free chain: w^T dv = k_beta_g^T (A^T dv) = k_beta_g^T b_dvb.
     assert bkbg is not None
@@ -1760,26 +1773,51 @@ def _fused_dhu_wy_intra_cumsum_kernel(
   dh_scratch[:] = dh_new
 
   # --- WY backward ---
-  dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local = compute_wy_backward(
-      bdo,
-      bdv,
-      bvn,
-      bv,
-      bh,
-      dh,
-      bq,
-      bk,
-      bg,
-      bb,
-      bA,
-      scale,
-      precision,
-      b_dvb=b_dvb,
-      g_exp=g_exp,
-      g_exp_last=g_exp_last,
-      g_exp_decay=g_exp_decay,
-      same_doc=same_doc,
-  )
+  if _defer_do_vn:
+    dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local, do_vn_dot = compute_wy_backward(
+        bdo,
+        bdv,
+        bvn,
+        bv,
+        bh,
+        dh,
+        bq,
+        bk,
+        bg,
+        bb,
+        bA,
+        scale,
+        precision,
+        b_dvb=b_dvb,
+        g_exp=g_exp,
+        g_exp_last=g_exp_last,
+        g_exp_decay=g_exp_decay,
+        same_doc=same_doc,
+        return_do_vn=True,
+    )
+    bdAqk = jnp.where(m_causal[None, :, :], do_vn_dot * scale, 0.0)
+  else:
+    dq_acc, dk_acc, b_dvb, db_acc, dg_acc, dAkk_local = compute_wy_backward(
+        bdo,
+        bdv,
+        bvn,
+        bv,
+        bh,
+        dh,
+        bq,
+        bk,
+        bg,
+        bb,
+        bA,
+        scale,
+        precision,
+        b_dvb=b_dvb,
+        g_exp=g_exp,
+        g_exp_last=g_exp_last,
+        g_exp_decay=g_exp_decay,
+        same_doc=same_doc,
+    )
+  assert bdAqk is not None
 
   # --- Intra backward + reverse cumsum ---
   dq_total, dk_total, db_total, dg_total = compute_intra_backward(
@@ -2149,7 +2187,12 @@ def _fused_dhu_wy_intra_cumsum_pallas_jit(
     if _frac > 0:
       vmem_budget = int(vmem_budget * _frac)
     elif BT > 64:
-      vmem_budget = (vmem_budget * 64) // BT
+      if has_A and scalar_gate:
+        # When A (akk) is saved from fwd, tri_inv_xor_dnc's 5*BT^2 scratch is
+        # eliminated; keep budget at 62% so TPU7x selects MB=12 (~25 MiB VMEM).
+        vmem_budget = int(vmem_budget * 0.62)
+      else:
+        vmem_budget = (vmem_budget * 64) // BT
     is_stateless_bf16_scalar = (
         act_dtype == jnp.bfloat16
         and not per_channel_gate
@@ -4742,6 +4785,16 @@ def chunk_gdn_bwd_custom(
 
   dconv_w = dconv_b = None
   if residuals.conv_weight is not None:
+    if dy_conv is None:
+      assert dq_bt is not None and dk_bt is not None and dv_bt is not None
+      dy_conv = jnp.concatenate(
+          [
+              dq_bt.reshape(B, T, q_size),
+              dk_bt.reshape(B, T, k_size),
+              dv_bt.reshape(B, T, H_V * V),
+          ],
+          axis=-1,
+      )
     assert residuals.qkv_raw is not None and dy_conv is not None
     if halo_len > 0:
       assert context_parallel_metadata is not None

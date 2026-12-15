@@ -195,6 +195,7 @@ def _tag_gdn_residuals(
   )
   if residuals is None:
     return output, None
+  tag_split_qkv = tag_qkv_conv and residuals.qkv_conv is None
   residuals = dataclasses.replace(
       residuals,
       qkv_conv=(
@@ -202,6 +203,9 @@ def _tag_gdn_residuals(
           if tag_qkv_conv
           else residuals.qkv_conv
       ),
+      q=_tag_array(residuals.q, ckpt_name) if tag_split_qkv else residuals.q,
+      k=_tag_array(residuals.k, ckpt_name) if tag_split_qkv else residuals.k,
+      v=_tag_array(residuals.v, ckpt_name) if tag_split_qkv else residuals.v,
       beta=(
           ad_checkpoint.checkpoint_name(residuals.beta, name=ckpt_name)
           if tag_beta
@@ -366,7 +370,7 @@ def _estimate_per_head_vmem_bytes(
   wy_elem = 4 if (two_pass_bf16 and elem_size == 2) else elem_size
   bt, k, v = chunk_size, head_k_dim, head_v_dim
   gw = k if per_channel_gate else 1
-  store_akk = is_kda or bt < 128
+  store_akk = is_kda or bt <= 128
   if bt <= 64:
     per_head_intra = (bt * k + bt * v + 2 * bt * bt) * wy_elem
   else:
@@ -1461,20 +1465,29 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
         chunk_sizes = tuple(cs for cs in base_cs if seq_len % cs == 0) or (64,)
       else:
         chunk_sizes = base_cs
+    cand_mbs = sorted({
+        3,
+        4,
+        6,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        *(gqa_repeats * k for k in (1, 2, 4, 8, 16)),
+    })
     mini_batches = tuple(
         mb
-        for mb in (8, 16, 32)
+        for mb in cand_mbs
         if mb <= heads and heads % mb == 0 and mb % gqa_repeats == 0
     ) or (None,)
     # Also tries the two-kernel forward where the single-kernel one applies.
     single_kernel_candidate = (
-        args.get("qkv") is None
-        and act_dtype == jnp.bfloat16
-        and segment_ids is None
+        act_dtype in (jnp.bfloat16, jnp.float32)
         and not cp_enabled
         and args.get("initial_state") is None
         and not args.get("output_final_state")
-        and not args.get("use_gate_in_kernel")
         and key_dim % 128 == 0
         and val_dim % 128 == 0
     )
@@ -1491,7 +1504,7 @@ class PallasMosaicTpuGatedDeltaNet(base.GatedDeltaNet[Config, Any]):
       )
       for mb in cs_mbs:
         configs.add(Config(chunk_size=cs, mini_batch=mb))
-        if cs == 64 and single_kernel_candidate:
+        if cs in (64, 128) and single_kernel_candidate:
           configs.add(
               Config(chunk_size=cs, mini_batch=mb, single_kernel_fwd=False)
           )
@@ -1671,9 +1684,21 @@ class PallasMosaicTpuGatedDeltaNetVjp(
     val_dim = int(args.get("head_v_dim") or 128)
     cs = _vjp_chunk_size(ba, _requested_gdn_chunk_size)
     two_pass = _vjp_two_pass_bf16(ba)
+    cand_mbs = sorted({
+        3,
+        4,
+        6,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        *(gqa_repeats * k for k in (1, 2, 4, 8, 16)),
+    })
     mini_batches = tuple(
         mb
-        for mb in (8, 16, 32)
+        for mb in cand_mbs
         if mb <= heads and heads % mb == 0 and mb % gqa_repeats == 0
     ) or (None,)
     cs_mbs = _valid_autotune_mini_batches(

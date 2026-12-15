@@ -87,7 +87,12 @@ def set_chain_precision(precision: str) -> None:
 
 
 def _tokamax_tpu_gdn_op(
-    *, chunk_size: int, two_pass_bf16: bool, mini_batch: int | None = None, vendored: bool = False
+    *,
+    chunk_size: int,
+    two_pass_bf16: bool,
+    mini_batch: int | None = None,
+    single_kernel_fwd: bool | None = None,
+    vendored: bool = False,
 ) -> Callable[..., tuple[Array, Array | None]]:
   """Returns a configured `GatedDeltaNet` op (installed tokamax, or the vendored one with `vendored=True`).
 
@@ -97,7 +102,12 @@ def _tokamax_tpu_gdn_op(
     if vendored:
       from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import pallas_mosaic_tpu as gdn_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
-      cfg = gdn_tpu.Config(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16, mini_batch=mini_batch)
+      cfg = gdn_tpu.Config(
+          chunk_size=chunk_size,
+          two_pass_bf16=two_pass_bf16,
+          mini_batch=mini_batch,
+          single_kernel_fwd=single_kernel_fwd,
+      )
       return gdn_tpu.PallasMosaicTpuGatedDeltaNet(config=cfg)
     from tokamax.ops import tpu as tokamax_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
@@ -341,4 +351,109 @@ def tokamax_chunk_gated_delta_rule(
     out = checkpoint_name(out, residual_checkpoint_name)
     if final_state is not None:
       final_state = checkpoint_name(final_state, residual_checkpoint_name)
+  return out, final_state
+
+
+def tokamax_fused_chunk_gated_delta_rule(
+    qkv: Array,
+    conv_weight: Array,
+    a: Array,
+    b: Array,
+    a_log: Array,
+    delta_time_bias: Array | None,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    conv_bias: Array | None = None,
+    chunk_size: int = TOKAMAX_GDN_CHUNK_SIZE,
+    use_qk_norm_in_gdn: bool = True,
+    compute_dtype: jax.typing.DTypeLike = jnp.bfloat16,
+    two_pass_bf16: bool = False,
+    segment_ids: Array | None = None,
+    residual_checkpoint_name: str | None = TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
+    implementation: str | Sequence[str] | None = None,
+    mini_batch: int | None = None,
+    single_kernel_fwd: bool | None = None,
+) -> tuple[Array, Array | None]:
+  """Fused causal depthwise conv1d + SiLU + scalar gate + beta sigmoid + GDN recurrence.
+
+  Takes raw pre-conv `qkv` (`[B, T, 2*H_QK*K + H_V*V]`), `conv_weight` (`[W, C_QKV]`),
+  raw pre-softplus decay logits `a` (`[B, T, H_V]`), pre-sigmoid `b` (`[B, T, H_V]`),
+  `a_log` (`[H_V]`), and optional `delta_time_bias` (`[H_V]`). On Mosaic TPU, runs
+  `conv1d + silu + l2norm + gate + beta + intra + inter-chunk state + output` in a single
+  Pallas forward kernel (`gdn_single_kernel_fwd`) with VMEM-resident conv halo and zero
+  intermediate `[B, T, C_QKV]` conv/silu HBM traffic.
+  """
+  allowed_chunk_sizes = (
+      TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES
+      if segment_ids is not None
+      else TOKAMAX_GDN_UNPACKED_CHUNK_SIZES
+  )
+  if isinstance(chunk_size, bool) or chunk_size not in allowed_chunk_sizes:
+    mode_desc = "packed " if segment_ids is not None else ""
+    raise NotImplementedError(
+        f"tokamax_fused_chunk_gated_delta_rule {mode_desc}requires chunk_size in {allowed_chunk_sizes}, "
+        f"got {chunk_size}."
+    )
+  seq_len = qkv.shape[1]
+  if seq_len % chunk_size != 0:
+    raise ValueError(
+        f"tokamax_fused_chunk_gated_delta_rule requires sequence length ({seq_len}) to be divisible by "
+        f"chunk_size ({chunk_size})."
+    )
+  if segment_ids is not None and segment_ids.shape != qkv.shape[:2]:
+    raise ValueError(
+        f"tokamax_fused_chunk_gated_delta_rule requires segment_ids shape {qkv.shape[:2]}, "
+        f"got {segment_ids.shape}."
+    )
+
+  gated_delta_net = _vendored_gdn_op()
+  initial_dtype = qkv.dtype
+  qkv_c = qkv.astype(compute_dtype)
+  segment_ids_i32 = segment_ids.astype(jnp.int32) if segment_ids is not None else None
+  resolved_impl = _resolve_implementation(qkv_c, implementation, True)
+
+  call_kwargs = {
+      "query": None,
+      "key": None,
+      "value": None,
+      "qkv": qkv_c,
+      "num_k_heads": num_k_heads,
+      "num_v_heads": num_v_heads,
+      "head_k_dim": head_k_dim,
+      "head_v_dim": head_v_dim,
+      "conv_weight": conv_weight,
+      "conv_bias": conv_bias,
+      "gate": a,
+      "beta": b,
+      "a_log": a_log,
+      "delta_time_bias": delta_time_bias,
+      "initial_state": None,
+      "output_final_state": False,
+      "use_qk_l2norm": use_qk_norm_in_gdn,
+      "use_gate_in_kernel": True,
+      "use_beta_sigmoid_in_kernel": True,
+      "chunk_size": chunk_size,
+      "segment_ids": segment_ids_i32,
+      "residual_checkpoint_name": residual_checkpoint_name,
+  }
+
+  if (two_pass_bf16 or mini_batch is not None or single_kernel_fwd is not None) and resolved_impl == "mosaic":
+    mosaic_op = _tokamax_tpu_gdn_op(
+        chunk_size=chunk_size,
+        two_pass_bf16=two_pass_bf16,
+        mini_batch=mini_batch,
+        single_kernel_fwd=single_kernel_fwd,
+        vendored=True,
+    )
+    out, final_state = mosaic_op(**call_kwargs)
+  else:
+    out, final_state = gated_delta_net(**call_kwargs, implementation=resolved_impl)
+
+  if out.dtype != initial_dtype:
+    out = out.astype(initial_dtype)
+  if residual_checkpoint_name is not None and resolved_impl == "xla":
+    out = checkpoint_name(out, residual_checkpoint_name)
   return out, final_state

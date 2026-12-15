@@ -280,6 +280,212 @@ def causal_conv1d_silu_fwd_bt(
   return out.astype(x.dtype)
 
 
+def _conv1d_silu_bwd_pallas_kernel(
+    x_ref,
+    x_halo_ref,
+    dy_ref,
+    w_ref,
+    b_ref,
+    meta_ref,
+    dx_ref,
+    dw_part_ref,
+    db_part_ref,
+    dacc_next_scr,
+    dw_scr,
+    db_scr,
+    *,
+    w_len: int,
+    nt: int,
+    has_bias: bool,
+    has_seg: bool,
+):
+  """Reverse-time streaming Pallas kernel for causal depthwise conv1d + SiLU backward."""
+  from jax.experimental import pallas as pl  # pylint: disable=g-import-not-at-top
+
+  rt = pl.program_id(2)
+  halo = 8
+
+  @pl.when(rt == 0)
+  def _init():
+    dacc_next_scr[...] = jnp.zeros_like(dacc_next_scr)
+    dw_scr[...] = jnp.zeros_like(dw_scr)
+    if has_bias:
+      db_scr[...] = jnp.zeros_like(db_scr)
+
+  x_c = x_ref[...].astype(jnp.float32)
+  x_p = x_halo_ref[...].astype(jnp.float32)
+  dy_f = dy_ref[...].astype(jnp.float32)
+  w_f = w_ref[...].astype(jnp.float32)
+
+  if has_seg:
+    meta = meta_ref[...]
+    valid_f = meta[0, :].astype(jnp.float32)[:, None]
+    lags_bits = meta[1, :]
+    leads_bits = meta[2, :]
+    dy_f = dy_f * valid_f
+  else:
+    valid_f = lags_bits = leads_bits = None
+
+  # Forward recompute of pre-SiLU acc in FP32 VMEM (no HBM dacc spill).
+  acc = x_c * w_f[halo - 1 : halo, :]
+  x_lags = [x_c]
+  for lag in range(1, w_len):
+    x_lag = jnp.concatenate([x_p[halo - lag :, :], x_c[:-lag, :]], axis=0)
+    if has_seg:
+      lag_m = ((lags_bits >> lag) & 1).astype(jnp.float32)[:, None]
+      x_lag = x_lag * lag_m
+    x_lags.append(x_lag)
+    acc = acc + x_lag * w_f[halo - 1 - lag : halo - lag, :]
+  if has_bias:
+    acc = acc + jnp.tile(b_ref[...].astype(jnp.float32), (x_c.shape[0] // halo, 1))
+
+  sig = jax.nn.sigmoid(acc)
+  dacc = dy_f * (sig * (1.0 + acc * (1.0 - sig)))
+  if has_seg:
+    dacc = dacc * valid_f
+
+  # Accumulate dw in FP32 VMEM scratch across chunks.
+  zero_row = jnp.zeros((x_c.shape[1],), dtype=jnp.float32)
+  dw_delta_rows = [zero_row] * halo
+  for lag in range(w_len):
+    dw_delta_rows[halo - 1 - lag] = jnp.sum(dacc * x_lags[lag], axis=0)
+  dw_scr[...] = dw_scr[...] + jnp.stack(dw_delta_rows, axis=0)
+  if has_bias:
+    db_sum = jnp.sum(dacc, axis=0, keepdims=True)
+    db_scr[...] = db_scr[...] + jnp.broadcast_to(db_sum, (halo, x_c.shape[1]))
+
+  # Reverse stencil dx using dacc_next_scr from chunk_id + 1.
+  dacc_next = dacc_next_scr[...]
+  dx = dacc * w_f[halo - 1 : halo, :]
+  for lag in range(1, w_len):
+    dacc_lead = jnp.concatenate([dacc[lag:, :], dacc_next[:lag, :]], axis=0)
+    if has_seg:
+      lead_m = ((leads_bits >> lag) & 1).astype(jnp.float32)[:, None]
+      dacc_lead = dacc_lead * lead_m
+    dx = dx + dacc_lead * w_f[halo - 1 - lag : halo - lag, :]
+
+  dacc_next_scr[...] = dacc[:halo, :]
+  dx_ref[...] = dx.astype(dx_ref.dtype)
+
+  @pl.when(rt == nt - 1)
+  def _store_dw():
+    dw_part_ref[...] = dw_scr[...]
+    if has_bias:
+      db_part_ref[...] = db_scr[...]
+
+
+def causal_conv1d_silu_bwd_pallas(
+    x: jax.Array,
+    weight: jax.Array,
+    bias: jax.Array | None,
+    dy: jax.Array,
+    canonical_segment_ids: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+  """Streaming Pallas TPU kernel for `causal_conv1d_silu_bwd_bt` (zero FP32 dacc HBM spill)."""
+  from jax.experimental import pallas as pl  # pylint: disable=g-import-not-at-top
+  from jax.experimental.pallas import tpu as pltpu  # pylint: disable=g-import-not-at-top
+
+  b, t_len, c = x.shape
+  w_len = weight.shape[0]
+  halo = 8
+  bt = 128
+  nt = t_len // bt
+  bc = 512 if c % 512 == 0 else 128
+  nc = c // bc
+  interpret = get_interpret()
+  has_bias = bias is not None
+  has_seg = canonical_segment_ids is not None
+
+  # Extract compact 8-row per-chunk halo (1/16th of x) without copying full x.
+  x_chunks = x.reshape(b, nt, bt, c)
+  if nt > 1:
+    x_halo = jnp.concatenate(
+        [jnp.zeros((b, 1, halo, c), dtype=x.dtype), x_chunks[:, :-1, bt - halo :, :]],
+        axis=1,
+    )
+  else:
+    x_halo = jnp.zeros((b, 1, halo, c), dtype=x.dtype)
+
+  w_pad = jnp.pad(weight.astype(jnp.float32), ((halo - w_len, 0), (0, 0)))
+  b_pad = jnp.broadcast_to(bias.astype(jnp.float32)[None, :], (halo, c)) if has_bias else None
+
+  if has_seg:
+    seg = canonical_segment_ids.astype(jnp.int32)
+    valid_c = (seg > 0).reshape(b, nt, bt).astype(jnp.int32)
+    lags_c = jnp.zeros((b, nt, bt), dtype=jnp.int32)
+    leads_c = jnp.zeros((b, nt, bt), dtype=jnp.int32)
+    for lag in range(1, w_len):
+      same = (seg[:, lag:] == seg[:, :-lag]) & (seg[:, lag:] > 0)
+      same_lag = jnp.pad(same, ((0, 0), (lag, 0))).reshape(b, nt, bt).astype(jnp.int32)
+      same_lead = jnp.pad(same, ((0, 0), (0, lag))).reshape(b, nt, bt).astype(jnp.int32)
+      lags_c = lags_c | (same_lag << lag)
+      leads_c = leads_c | (same_lead << lag)
+    meta_3 = jnp.stack([valid_c, lags_c, leads_c], axis=2)
+    meta_8 = jnp.pad(meta_3, ((0, 0), (0, 0), (0, halo - 3), (0, 0)))
+  else:
+    meta_8 = None
+
+  def _rev_t(rt):
+    return nt - 1 - rt
+
+  w_spec = (
+      pl.BlockSpec((halo, bc), lambda bi, ci, rt: (0, ci))
+      if interpret
+      else pl.BlockSpec((halo, bc), lambda bi, ci, rt: (0, ci), pipeline_mode=pl.Buffered(1))
+  )
+  in_specs = [
+      pl.BlockSpec((None, bt, bc), lambda bi, ci, rt: (bi, _rev_t(rt), ci)),
+      pl.BlockSpec((None, None, halo, bc), lambda bi, ci, rt: (bi, _rev_t(rt), 0, ci)),
+      pl.BlockSpec((None, bt, bc), lambda bi, ci, rt: (bi, _rev_t(rt), ci)),
+      w_spec,
+      w_spec if has_bias else None,
+      pl.BlockSpec((None, None, halo, bt), lambda bi, ci, rt: (bi, _rev_t(rt), 0, 0)) if has_seg else None,
+  ]
+  dw_out_spec = (
+      pl.BlockSpec((None, halo, bc), lambda bi, ci, rt: (bi, 0, ci))
+      if interpret
+      else pl.BlockSpec((None, halo, bc), lambda bi, ci, rt: (bi, 0, ci), pipeline_mode=pl.Buffered(1))
+  )
+  out_specs = [
+      pl.BlockSpec((None, bt, bc), lambda bi, ci, rt: (bi, _rev_t(rt), ci)),
+      dw_out_spec,
+      dw_out_spec if has_bias else None,
+  ]
+  out_shape = [
+      jax.ShapeDtypeStruct((b, t_len, c), x.dtype),
+      jax.ShapeDtypeStruct((b, halo, c), jnp.float32),
+      jax.ShapeDtypeStruct((b, halo, c), jnp.float32) if has_bias else None,
+  ]
+  scratch_shapes = [
+      pltpu.VMEM((halo, bc), jnp.float32),
+      pltpu.VMEM((halo, bc), jnp.float32),
+      pltpu.VMEM((halo, bc), jnp.float32) if has_bias else None,
+  ]
+  dx, dw_parts, db_parts = pl.pallas_call(
+      functools.partial(
+          _conv1d_silu_bwd_pallas_kernel,
+          w_len=w_len,
+          nt=nt,
+          has_bias=has_bias,
+          has_seg=has_seg,
+      ),
+      grid=(b, nc, nt),
+      in_specs=in_specs,
+      out_specs=out_specs,
+      out_shape=out_shape,
+      scratch_shapes=scratch_shapes,
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel", "arbitrary"),
+          vmem_limit_bytes=32 * 1024 * 1024,
+      ),
+      interpret=interpret,
+      name="gdn_conv1d_silu_bwd_pallas",
+  )(x, x_halo, dy, w_pad, b_pad, meta_8)
+  dw = jnp.sum(dw_parts[:, halo - w_len :, :], axis=0).astype(weight.dtype)
+  db = jnp.sum(db_parts[:, 0, :], axis=0).astype(bias.dtype) if has_bias else None
+  return dx, dw, db
+
+
 def causal_conv1d_silu_bwd_bt(
     x: jax.Array,
     weight: jax.Array,
@@ -296,6 +502,9 @@ def causal_conv1d_silu_bwd_bt(
     segment_ids, _, _ = canonicalize_packed_segment_ids(segment_ids)
   w_len = weight.shape[0]
   t_len = x.shape[1]
+  c = x.shape[2]
+  if t_len >= 128 and t_len % 128 == 0 and c % 128 == 0 and 1 <= w_len <= 8:
+    return causal_conv1d_silu_bwd_pallas(x, weight, bias, dy, canonical_segment_ids=segment_ids)
   x_pad = jnp.pad(x, ((0, 0), (w_len - 1, 0), (0, 0))) if w_len > 1 else x
   w_f32 = weight.astype(jnp.float32)
   dy_f32 = dy.astype(jnp.float32)

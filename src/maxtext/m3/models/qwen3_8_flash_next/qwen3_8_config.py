@@ -69,6 +69,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   gdn_conv_boundary_elementwise: bool = Field(False)
   gdn_kernel: Literal["jax", "tokamax_gdn"] = Field("jax")
   gdn_two_phase: bool = Field(False)
+  gdn_tokamax_fused_conv_gate: bool = Field(False)
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -87,6 +88,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   qsa_attention_kernel: Literal["dense", "flash"] = Field("flash")
   qsa_indexer_local_idx: Literal["gather", "prefix"] = Field("gather")
   qsa_indexer_prefix_no_inner_padding: bool = Field(False)
+  qsa_block_sparse_kernel: Literal["jax", "pallas"] = Field("jax")
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True
@@ -209,6 +211,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "gdn_conv_boundary_elementwise": "gdn_conv_boundary_elementwise",
       "gdn_kernel": "gdn_kernel",
       "gdn_two_phase": "gdn_two_phase",
+      "gdn_tokamax_fused_conv_gate": "gdn_tokamax_fused_conv_gate",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",
@@ -221,6 +224,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "qsa_attention_kernel": "qsa_attention_kernel",
       "qsa_indexer_local_idx": "qsa_indexer_local_idx",
       "qsa_indexer_prefix_no_inner_padding": "qsa_indexer_prefix_no_inner_padding",
+      "qsa_block_sparse_kernel": "qsa_block_sparse_kernel",
       "use_ple_layer": "use_ple_layer",
       "ple_layer_id": "ple_layer_id",
       "ple_embed_dim": "ple_embed_dim",

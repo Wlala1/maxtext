@@ -40,6 +40,7 @@ from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda.utils import
 )
 
 _TPU_VMEM_USAGE_FRACTION = 0.9
+_MEDIUM_VMEM_THRESHOLD_BYTES = 48 * 1024 * 1024
 _HIGH_VMEM_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 
@@ -104,12 +105,15 @@ def get_max_mini_batch(
   if vmem_limit_bytes is None:
     vmem_limit_bytes = get_vmem_limit_bytes()
   high_vmem = vmem_limit_bytes > _HIGH_VMEM_THRESHOLD_BYTES
+  medium_vmem = vmem_limit_bytes >= _MEDIUM_VMEM_THRESHOLD_BYTES
   if chunk_size is None:
     return 32 if high_vmem else 16
   if chunk_size <= 64:
     return 32
   if chunk_size <= 128 and high_vmem:
     return 16
+  if chunk_size <= 128 and medium_vmem:
+    return 12
   return 1
 
 

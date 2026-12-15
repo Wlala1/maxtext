@@ -517,6 +517,7 @@ def _pallas_grouped_matmul(
           tile_info=_gmm_tiling(gmm_v2),
           preferred_element_type=out_dtype,
           maybe_quantize_lhs=False,
+          tail_chunks=True,
       )
     out = out_pad[:m, :n].astype(out_dtype)
     return _mask_rows(valid_rows, out)
@@ -589,16 +590,8 @@ def _pallas_grouped_matmul_bwd(
     kernel_transpose_rhs = jax.dtypes.itemsize_bits(rhs_pad.dtype) >= 8
     dlhs_rhs = rhs_pad if kernel_transpose_rhs else rhs_pad.swapaxes(1, 2)
     with _pallas_matmul_precision_context(lhs.dtype, force_fp32=eff_prec == jax.lax.Precision.HIGHEST):
-      dlhs_pad = gmm_v2.gmm_v2(
-          lhs=grad_pad,
-          rhs=dlhs_rhs,
-          group_sizes=group_sizes,
-          rhs_scale=None,
-          tile_info=_gmm_tiling(gmm_v2),
-          preferred_element_type=lhs_pad.dtype,
-          maybe_quantize_lhs=False,
-          transpose_rhs=kernel_transpose_rhs,
-      )
+      # Issue tgmm_v2 (drhs) BEFORE gmm_v2 (dlhs) so weight-gradient Reduce-Scatter
+      # can start on SparseCore while dlhs + SwiGLU/dispatch/attention backward execute.
       drhs_pad = tgmm_v2.tgmm_v2(
           lhs=lhs_pad,
           rhs=grad_pad,
@@ -608,6 +601,17 @@ def _pallas_grouped_matmul_bwd(
           precision=eff_prec,
           preferred_element_type=rhs_pad.dtype,
           tile_info=_tgmm_tiling(tgmm_v2),
+      )
+      dlhs_pad = gmm_v2.gmm_v2(
+          lhs=grad_pad,
+          rhs=dlhs_rhs,
+          group_sizes=group_sizes,
+          rhs_scale=None,
+          tile_info=_gmm_tiling(gmm_v2),
+          preferred_element_type=lhs_pad.dtype,
+          maybe_quantize_lhs=False,
+          transpose_rhs=kernel_transpose_rhs,
+          tail_chunks=True,
       )
     dlhs = _mask_rows(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype))
     return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
@@ -1800,13 +1804,14 @@ def _lean_combine_rows_fwd(y, w_slots, perm, inv_perm, num_tokens):
 
 def _lean_combine_rows_bwd(num_tokens, res, g):
   y, w_slots, perm, inv_perm = res
-  top_k = y.shape[0] // num_tokens
   g32 = g.astype(_COMBINE_DTYPE)
+  g_sorted = g32[perm % num_tokens]
   # dy[s] = w[perm[s]] * g[perm[s] % T]   (rows of y are in expert-sorted order)
-  dy = (g32[perm % num_tokens] * w_slots.astype(_COMBINE_DTYPE)[perm][:, None]).astype(y.dtype)
-  # dw[j, t] = <g[t], y[inv_perm[j * T + t]]>
-  y_slots = jnp.reshape(y[inv_perm].astype(_COMBINE_DTYPE), (top_k, num_tokens, y.shape[-1]))
-  dw = jnp.sum(y_slots * g32[None], axis=-1).reshape(-1).astype(w_slots.dtype)
+  dy = (g_sorted * w_slots.astype(_COMBINE_DTYPE)[perm][:, None]).astype(y.dtype)
+  # dw[j * T + t] = <g[t], y[inv_perm[j * T + t]]> == <g_sorted[s], y[s]>[inv_perm]
+  # Reuses g_sorted and reads y sequentially instead of a second 1.47 GiB random gather.
+  dw_sorted = jnp.sum(y.astype(_COMBINE_DTYPE) * g_sorted, axis=-1)
+  dw = dw_sorted[inv_perm].astype(w_slots.dtype)
   return dy, dw, None, None
 
 
@@ -2267,7 +2272,15 @@ def _sharded_grouped(
           jnp.int32
       )
       flat_w_km = jnp.reshape(jnp.transpose(jnp.reshape(weights_sh, (num_tokens, top_k))), (num_slots,))
-      perm = jnp.argsort(flat_idx_km, stable=True).astype(jnp.int32)
+      pos_bits = max(1, (num_slots - 1).bit_length())
+      key_bits = max(1, (num_experts - 1).bit_length())
+      if pos_bits + key_bits <= 32:
+        # Bit-identical 1-operand uint32 packed stable sort (avoids 2-operand stable argsort).
+        pos_mask = jnp.uint32((1 << pos_bits) - 1)
+        packed = (flat_idx_km.astype(jnp.uint32) << jnp.uint32(pos_bits)) | jnp.arange(num_slots, dtype=jnp.uint32)
+        perm = (jax.lax.sort(packed, is_stable=False) & pos_mask).astype(jnp.int32)
+      else:
+        perm = jnp.argsort(flat_idx_km, stable=True).astype(jnp.int32)
       inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
       group_sizes = jnp.bincount(flat_idx_km, length=num_experts).astype(jnp.int32)
       sorted_x = _lean_dispatch_rows(flat_x, perm, inv_perm, num_tokens)

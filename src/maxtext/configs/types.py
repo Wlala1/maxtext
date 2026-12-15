@@ -3187,6 +3187,13 @@ class Qwen3_8FlashNext(BaseModel):
   gdn_tokamax_mini_batch: int = Field(
       0, ge=0, description="gdn_kernel='tokamax_gdn': value heads per kernel grid step; 0 = kernel heuristic."
   )
+  gdn_tokamax_fused_conv_gate: bool = Field(
+      False,
+      description=(
+          "gdn_kernel='tokamax_gdn': fuse causal depthwise conv1d+silu and scalar decay gate (-exp(A_log)*softplus)"
+          " into the single-kernel Mosaic forward pass, eliminating intermediate [B, S, C_QKV] conv/silu HBM traffic."
+      ),
+  )
   gdn_conv_impl: Literal["gather", "shift"] = Field(
       "gather",
       description=(
@@ -3223,6 +3230,14 @@ class Qwen3_8FlashNext(BaseModel):
           "Qwen3.8 QSA attention kernel: 'dense' materializes the full score matrix; 'flash' dispatches through"
           " Tokamax Splash Attention when s <= index_select_budget and tiled block-sparse FlashAttention with a"
           " 32-bit packed block bitmap when s > index_select_budget."
+      ),
+  )
+  qsa_block_sparse_kernel: Literal["jax", "pallas"] = Field(
+      "jax",
+      description=(
+          "Qwen3.8 QSA s > token_budget block-sparse backend when qsa_attention_kernel='flash': 'jax' uses tiled"
+          " JAX scan; 'pallas' uses Mosaic TPU Pallas forward and split dQ/dKV backward kernels reading the"
+          " packed token bitmap in VMEM with SMEM empty-tile skipping."
       ),
   )
   use_ple_layer: bool = Field(False, description="Whether to use Per-Layer Embedding (PLE).")

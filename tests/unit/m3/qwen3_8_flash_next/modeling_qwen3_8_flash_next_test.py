@@ -4588,6 +4588,8 @@ def _create_mini_config(
       "qsa_indexer_prefix_no_inner_padding": False,
       "hc_kernel": "jax",
       "moe_lean_bf16_expert_out": False,
+      "gdn_tokamax_fused_conv_gate": False,
+      "qsa_block_sparse_kernel": "jax",
   }
   base.update(kwargs)
   return types.SimpleNamespace(**base)
