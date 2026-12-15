@@ -63,6 +63,12 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # Runtime kernel selection (numerics/performance only; no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field("block_doubling")
+  gdn_matmul_precision: Literal["highest", "high", "default"] = Field("highest")
+  hc_fused: bool = Field(False)
+  hc_kernel: Literal["jax", "pallas"] = Field("jax")
+  gdn_conv_boundary_elementwise: bool = Field(False)
+  gdn_kernel: Literal["jax", "tokamax_gdn"] = Field("jax")
+  gdn_two_phase: bool = Field(False)
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -78,7 +84,9 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   # Runtime kernel selection (numerics/performance only; no effect on parameters or checkpoints), not architecture.
   # TODO(m3): move to a TrainingConfig kernel section once one exists.
   qsa_indexer_mask: Literal["gather", "reshape"] = Field("gather")
-  qsa_attention_kernel: Literal["dense", "flash"] = Field("dense")
+  qsa_attention_kernel: Literal["dense", "flash"] = Field("flash")
+  qsa_indexer_local_idx: Literal["gather", "prefix"] = Field("gather")
+  qsa_indexer_prefix_no_inner_padding: bool = Field(False)
 
   # Per-Layer Embedding (PLE)
   use_ple_layer: bool = True
@@ -91,6 +99,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   make_ngram_vocab_size_divisible_by: int = Field(128, gt=0)
   split_ngram_parts: int = Field(128, gt=0)
   ple_seed: int = Field(1234)
+  ple_routed_lookup: bool = False
+  moe_lean_bf16_expert_out: bool = Field(False)
   eos_token_id: int = Field(248044, ge=0)
 
   # Multi-Token Prediction (MTP)
@@ -193,6 +203,12 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "gdn_output_gate_activation": "gdn_output_gate_activation",
       "use_qk_norm_in_gdn": "use_qk_norm_in_gdn",
       "gdn_chunk_inverse": "gdn_chunk_inverse",
+      "gdn_matmul_precision": "gdn_matmul_precision",
+      "hc_fused": "hc_fused",
+      "hc_kernel": "hc_kernel",
+      "gdn_conv_boundary_elementwise": "gdn_conv_boundary_elementwise",
+      "gdn_kernel": "gdn_kernel",
+      "gdn_two_phase": "gdn_two_phase",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",
@@ -203,6 +219,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "index_select_budget": "indexer_budget",
       "qsa_indexer_mask": "qsa_indexer_mask",
       "qsa_attention_kernel": "qsa_attention_kernel",
+      "qsa_indexer_local_idx": "qsa_indexer_local_idx",
+      "qsa_indexer_prefix_no_inner_padding": "qsa_indexer_prefix_no_inner_padding",
       "use_ple_layer": "use_ple_layer",
       "ple_layer_id": "ple_layer_id",
       "ple_embed_dim": "ple_embed_dim",
@@ -213,6 +231,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "make_ngram_vocab_size_divisible_by": "make_ngram_vocab_size_divisible_by",
       "split_ngram_parts": "split_ngram_parts",
       "ple_seed": "ple_seed",
+      "ple_routed_lookup": "ple_routed_lookup",
+      "moe_lean_bf16_expert_out": "moe_lean_bf16_expert_out",
       "ple_eos_token_id": "eos_token_id",
       "mtp_num_layers": "num_nextn_predict_layers",
       "mtp_loss_scaling_factor": "mtp_loss_scaling_factor",

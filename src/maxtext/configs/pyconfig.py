@@ -157,6 +157,32 @@ def validate_no_keys_overridden_twice(model_loaded_cfg: omegaconf.DictConfig, ov
     )
 
 
+# `MaxTextConfig` keys pyconfig forwards into an m3 registry preset instead of rejecting them as a double override.
+# A layer-count trim is a legitimate architecture change that the preset must re-validate (`num_hidden_layers %
+# full_attention_interval == 0`, `ple_layer_id < num_hidden_layers`), so it goes through the registry rather than
+# `override_model_config=True`, which would disable `validate_no_keys_overridden_twice` for every other key too.
+_M3_REGISTRY_FORWARDED_KEYS: tuple[str, ...] = ("base_num_decoder_layers",)
+
+
+def _m3_registry_overrides(
+    cli_cfg: omegaconf.DictConfig,
+    kwargs: dict[str, Any],
+    overrides_cfg: omegaconf.DictConfig,
+    mappable_keys: frozenset[str],
+) -> dict[str, Any]:
+  """Returns explicitly provided CLI/kwarg values that pyconfig forwards into an m3 registry preset.
+
+  Only keys the preset actually maps are forwarded; a model whose preset has no such field keeps the plain override
+  semantics it had before this entry point existed.
+  """
+  explicit_keys = set(omegaconf.OmegaConf.to_container(cli_cfg, resolve=True).keys()) | set(kwargs)
+  return {
+      key: overrides_cfg[key]
+      for key in _M3_REGISTRY_FORWARDED_KEYS
+      if key in explicit_keys and key in mappable_keys
+  }
+
+
 def resolve_config_path(param: str) -> str:
   """Resolve config path to auto rewrite to use new src folder."""
   if os.path.isfile(param):
@@ -680,9 +706,21 @@ def _initialize_pydantic(argv: list[str] | None = None, config_class: type[Any] 
       # m3-only models have no YAML: use the registry preset's `to_pyconfig_dict()`.
       from maxtext.m3.models import registry as m3_registry  # pylint: disable=import-outside-toplevel
 
-      m3_model_dict = m3_registry.get_pyconfig_model_dict(model_name)
+      m3_overrides = (
+          {}
+          if temp_cfg.get("override_model_config")
+          else _m3_registry_overrides(
+              cli_cfg, kwargs, overrides_cfg, m3_registry.pyconfig_keys_mapped_by_preset(model_name)
+          )
+      )
+      m3_model_dict = m3_registry.get_pyconfig_model_dict(model_name, **m3_overrides)
       if m3_model_dict is not None:
         model_loaded_cfg = omegaconf.OmegaConf.create(m3_model_dict)
+        for forwarded_key in m3_overrides:
+          # The CLI/kwarg value already won and the registry preset re-validated it, so leaving the preset copy in
+          # would only make `validate_no_keys_overridden_twice` compare that one value against itself (and trip on
+          # the CLI's string form). Every other key keeps its full conflict check.
+          del model_loaded_cfg[forwarded_key]
       else:
         logger.warning("Model config for '%s' not found at %s", model_name, model_config_path)
 

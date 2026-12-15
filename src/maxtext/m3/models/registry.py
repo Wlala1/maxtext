@@ -26,6 +26,7 @@ from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 from maxtext.m3.models.qwen3_moe.qwen3_moe_config import Qwen3MoeConfig
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
+from pydantic import ValidationError
 
 # Zero-argument preset factory (e.g. a `ModelConfig` subclass or a `@classmethod` preset).
 ModelConfigFactory = Callable[[], ModelConfig]
@@ -81,9 +82,46 @@ def get_model_config(
   return type(base_cfg).model_validate(merged)
 
 
-def get_pyconfig_model_dict(model_name: str) -> dict[str, Any] | None:
-  """Returns transitional `MaxTextConfig` field overrides for a YAML-free registered model, or `None`."""
+def pyconfig_keys_mapped_by_preset(model_name: str) -> frozenset[str]:
+  """Returns the `MaxTextConfig` keys the registered preset maps to one of its own fields.
+
+  Callers use this to decide whether a key can be re-validated through the preset at all; a model whose preset has no
+  such field keeps the plain override semantics it had before.
+  """
   try:
-    return get_model_config(model_name).to_pyconfig_dict()
+    base_cfg = get_model_config(model_name)
+  except KeyError:
+    return frozenset()
+  return frozenset(type(base_cfg).PYCONFIG_KEYS)
+
+
+def get_pyconfig_model_dict(model_name: str, **pyconfig_overrides: Any) -> dict[str, Any] | None:
+  """Returns transitional `MaxTextConfig` field overrides for a YAML-free registered model, or `None`.
+
+  `pyconfig_overrides` are keyed by `MaxTextConfig` name (`base_num_decoder_layers`, ...). Each is mapped to the
+  preset's HuggingFace field through `PYCONFIG_KEYS` and re-validated by the family `ModelConfig` (not merged after
+  the fact), so family invariants such as `num_hidden_layers % full_attention_interval == 0` and
+  `ple_layer_id < num_hidden_layers` still apply to the overridden value.
+  """
+  try:
+    base_cfg = get_model_config(model_name)
   except KeyError:
     return None
+  if not pyconfig_overrides:
+    return base_cfg.to_pyconfig_dict()
+
+  pyconfig_keys = type(base_cfg).PYCONFIG_KEYS
+  field_overrides = {}
+  for pyconfig_key, value in pyconfig_overrides.items():
+    if pyconfig_key not in pyconfig_keys:
+      raise KeyError(
+          f"m3 model {model_name!r} does not map MaxText key {pyconfig_key!r} to a preset field, so it cannot be "
+          "applied as a registry override."
+      )
+    field_overrides[pyconfig_keys[pyconfig_key]] = value
+  described = ", ".join(f"{key}={value!r}" for key, value in sorted(pyconfig_overrides.items()))
+  try:
+    overridden_cfg = get_model_config(model_name, type(base_cfg), **field_overrides)
+  except ValidationError as exc:
+    raise ValueError(f"m3 model {model_name!r} rejects registry override {described}: {exc}") from exc
+  return overridden_cfg.to_pyconfig_dict()

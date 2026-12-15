@@ -40,13 +40,16 @@ from absl.testing import absltest
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from maxtext.common.common_types import UntrainableParam, variable_collection_name  # pylint: disable=no-name-in-module
 from maxtext.configs import pyconfig  # pylint: disable=no-name-in-module
 from maxtext.m3 import models as m3_models  # pylint: disable=no-name-in-module
 from maxtext.m3.core import sharding as m3_sharding  # pylint: disable=no-name-in-module
 from maxtext.m3.infra import remat as m3_remat  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next  # pylint: disable=no-name-in-module
+from maxtext.optimizers import optimizers  # pylint: disable=no-name-in-module
 from maxtext.utils import globals as maxtext_globals  # pylint: disable=no-name-in-module
 import numpy as np
+import optax
 import pytest
 
 torch: Any
@@ -2665,6 +2668,779 @@ class Qwen3_8QSAAttentionTest(_SingleDeviceMeshTestCase):
       self.assertGreaterEqual(len(re.findall(r"\breduce-scatter(?:-start)?\(", bsa_bwd_hlo)), 2)
       self.assertEqual(len(re.findall(r"=\s*[^=]*\ball-reduce(?:-start)?\(", bsa_bwd_hlo)), 0)
 
+  def test_qsa_tiled_indexer_bounds_and_unpacked_chunk_parity(self):
+    """Verifies `tiled_qsa_top_k` argument validation and bit-exact unpacked chunk parity across fp32/bf16."""
+    rng = np.random.default_rng(1409)
+    with self.assertRaises(ValueError):
+      modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(block_chunk_size=0, rngs=nnx.Rngs(0))
+    with self.assertRaises(ValueError):
+      modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(block_chunk_size=-4, rngs=nnx.Rngs(0))
+
+    emb_dim, h_idx, d_idx, c = 64, 4, 32, 4
+    rope = modeling_qwen3_8_flash_next.Qwen3_8RotaryEmbedding(
+        head_dim=64, partial_rotary_factor=0.5, rope_theta=10000.0, mrope_section=(6, 5, 5)
+    )
+
+    q_v = jnp.ones((1, 16, h_idx, d_idx), dtype=jnp.float32)
+    bk_v = jnp.ones((1, 4, d_idx), dtype=jnp.float32)
+    bv_v = jnp.ones((1, 4), dtype=bool)
+    bseg_v = jnp.ones((1, 4), dtype=jnp.int32)
+    gs_v = jnp.arange(4, dtype=jnp.int32)[None, :] * c
+    seg_v = jnp.ones((1, 16), dtype=jnp.int32)
+    for bad_kw, err_pat in (
+        ({"k_top": 2, "block_chunk_size": 0, "index_head_dim": d_idx}, "block_chunk_size > 0"),
+        ({"k_top": -1, "block_chunk_size": 2, "index_head_dim": d_idx}, "1 <= k_top <= num_blocks"),
+        ({"k_top": 0, "block_chunk_size": 2, "index_head_dim": d_idx}, "1 <= k_top <= num_blocks"),
+        ({"k_top": 5, "block_chunk_size": 2, "index_head_dim": d_idx}, "1 <= k_top <= num_blocks"),
+        ({"k_top": 2, "block_chunk_size": 2, "index_head_dim": d_idx + 4}, "index_head_dim"),
+    ):
+      with self.assertRaisesRegex(ValueError, err_pat):
+        modeling_qwen3_8_flash_next.tiled_qsa_top_k(q_v, bk_v, bv_v, bseg_v, gs_v, seg_v, compress_ratio=c, **bad_kw)
+
+    for dt in (jnp.float32, jnp.bfloat16):
+      idx = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+          emb_dim=emb_dim,
+          index_n_heads=h_idx,
+          index_kv_heads=1,
+          index_head_dim=d_idx,
+          token_budget=16,
+          compress_ratio=c,
+          dtype=dt,
+          weight_dtype=dt,
+          rngs=nnx.Rngs(11),
+      )
+      with self.assertRaises(ValueError):
+        x0 = jnp.zeros((1, 8, emb_dim), dtype=dt)
+        cos0, sin0 = rope(x0, jnp.arange(8, dtype=jnp.int32)[None, :])
+        idx(x0, (cos0, sin0), return_token_mask=False, block_chunk_size=0)
+
+      b, s = 2, 80  # M = 20 != d_idx // 2 (16), breaking RoPE half-dim symmetry.
+      x = jnp.array(rng.standard_normal((b, s, emb_dim)), dtype=dt)
+      pos = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+      cos, sin = rope(x, pos)
+      _, blk_dense = idx(x, (cos, sin), return_token_mask=True)
+      for mc in (None, 1, 3, 4, 7):
+        tmask_f, blk_tiled = jax.jit(
+            lambda xi, ci, si, mod_i=idx, mc_i=mc: mod_i(xi, (ci, si), return_token_mask=False, block_chunk_size=mc_i)
+        )(x, cos, sin)
+        self.assertIsNone(tmask_f)
+        np.testing.assert_array_equal(np.asarray(blk_tiled), np.asarray(blk_dense))
+
+  def test_qsa_tiled_indexer_packed_padding_all_masked_and_ties(self):
+    """Verifies packed multi-doc padding, all-masked finite gradients, and exact tie-breaking."""
+    rng = np.random.default_rng(1411)
+    emb_dim, h_idx, d_idx, c = 64, 4, 32, 4
+    rope = modeling_qwen3_8_flash_next.Qwen3_8RotaryEmbedding(
+        head_dim=64, partial_rotary_factor=0.5, rope_theta=10000.0, mrope_section=(6, 5, 5)
+    )
+    idx_f32 = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+        emb_dim=emb_dim,
+        index_n_heads=h_idx,
+        index_kv_heads=1,
+        index_head_dim=d_idx,
+        token_budget=16,
+        compress_ratio=c,
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(17),
+    )
+    b, s = 2, 80
+    x = jnp.array(rng.standard_normal((b, s, emb_dim)), dtype=jnp.float32)
+    pos = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+    cos, sin = rope(x, pos)
+    seg = jnp.ones((b, s), dtype=jnp.int32)
+    seg = seg.at[0, 18:38].set(2).at[0, 38:44].set(0).at[0, 44:].set(3).at[1, :5].set(0).at[1, 31:].set(2)
+    amask = jnp.ones((b, s), dtype=jnp.int32).at[0, 72:].set(0).at[1, 27:31].set(0)
+    for m_in, s_in in ((amask, None), (None, seg), (amask, seg)):
+      _, blk_d = idx_f32(x, (cos, sin), attention_mask=m_in, segment_ids=s_in, return_token_mask=True)
+      _, blk_t = idx_f32(
+          x, (cos, sin), attention_mask=m_in, segment_ids=s_in, return_token_mask=False, block_chunk_size=3
+      )
+      np.testing.assert_array_equal(np.asarray(blk_t), np.asarray(blk_d))
+
+    attn_mask_check = modeling_qwen3_8_flash_next.Qwen3_8SparseAttention(
+        emb_dim,
+        4,
+        2,
+        32,
+        0.25,
+        10000.0,
+        (2, 1, 1),
+        2,
+        1,
+        32,
+        16,
+        4,
+        1e-6,
+        jnp.float32,
+        jnp.float32,
+        attention_kernel="flash",
+        rngs=nnx.Rngs(83),
+    )
+    attn_mask_check.indexer.block_chunk_size = 2
+    x_m = jnp.array(rng.standard_normal((2, 48, emb_dim)), dtype=jnp.float32)
+    pos_m = jnp.tile(jnp.arange(48, dtype=jnp.int32), (2, 1))
+    for am_case in (
+        jnp.ones((2, 48), dtype=jnp.int32).at[0, :].set(0),
+        jnp.zeros((2, 48), dtype=jnp.int32),
+    ):
+      (_, sel_m), (g_m, dx_m) = nnx.jit(
+          nnx.value_and_grad(
+              lambda mod, xi, am=am_case: (
+                  jnp.sum(mod(xi, position_ids=pos_m, attention_mask=am, return_selected_blocks=True)[0]),
+                  mod(xi, position_ids=pos_m, attention_mask=am, return_selected_blocks=True)[1],
+              ),
+              argnums=(0, 1),
+              has_aux=True,
+          )
+      )(attn_mask_check, x_m)
+      np.testing.assert_array_equal(np.asarray(sel_m[0]), -1)
+      self.assertTrue(np.all(np.isfinite(np.asarray(dx_m))))
+      for leaf in jax.tree_util.tree_leaves(nnx.state(g_m)):
+        self.assertTrue(np.all(np.isfinite(np.asarray(leaf))))
+
+    x_zero = jnp.zeros((b, s, emb_dim), dtype=jnp.float32)
+    _, blk_zero_d = idx_f32(x_zero, (cos, sin), segment_ids=seg, return_token_mask=True)
+    _, blk_zero_t = idx_f32(x_zero, (cos, sin), segment_ids=seg, return_token_mask=False, block_chunk_size=3)
+    np.testing.assert_array_equal(np.asarray(blk_zero_t), np.asarray(blk_zero_d))
+
+    m_tie = s // c
+    q_tie = jnp.ones((b, s, h_idx, d_idx), dtype=jnp.float32)
+    bk_neg = -jnp.ones((b, m_tie, d_idx), dtype=jnp.float32)
+    bv_all = jnp.ones((b, m_tie), dtype=bool)
+    gs_all = jnp.broadcast_to(jnp.arange(m_tie, dtype=jnp.int32)[None, :] * c, (b, m_tie))
+    seg_all = jnp.ones((b, s), dtype=jnp.int32)
+    bseg_all = jnp.ones((b, m_tie), dtype=jnp.int32)
+    bk_dyadic = jnp.broadcast_to(
+        jnp.array([0.5, 1.25], dtype=jnp.float32)[None, None, :, None], (b, m_tie // 2, 2, d_idx)
+    ).reshape(b, m_tie, d_idx)
+    bk_dup = jnp.broadcast_to(
+        jnp.array(rng.standard_normal((b, 1, 2, d_idx)), dtype=jnp.float32), (b, m_tie // 2, 2, d_idx)
+    ).reshape(b, m_tie, d_idx)
+    for exact_vals, bk_case in ((True, bk_neg), (True, bk_dyadic), (False, bk_dup)):
+      raw_ref = jnp.einsum("bthd,bmd->bthm", q_tie, bk_case)
+      sc_ref = jnp.sum(jax.nn.relu(raw_ref), axis=2) / jnp.sqrt(float(d_idx))
+      valid_ref = (gs_all + c - 1)[:, None, :] <= jnp.arange(s)[None, :, None]
+      dv, di = jax.lax.top_k(jnp.where(valid_ref, sc_ref, -1e9), 5)
+      tv, ti = modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+          q_tie,
+          bk_case,
+          bv_all,
+          bseg_all,
+          gs_all,
+          seg_all,
+          compress_ratio=c,
+          index_head_dim=d_idx,
+          k_top=5,
+          block_chunk_size=3,
+      )
+      if exact_vals:
+        np.testing.assert_array_equal(np.asarray(tv), np.asarray(dv))
+      else:
+        np.testing.assert_allclose(np.asarray(tv), np.asarray(dv), rtol=1e-6, atol=1e-6)
+      np.testing.assert_array_equal(np.asarray(ti), np.asarray(di))
+
+  def test_qsa_tiled_indexer_short_seqs_hlo_and_tail_boundary(self):
+    """Verifies short/non-divisible sequences, dense-score-free HLO, and tail-chunk boundary negative control."""
+    rng = np.random.default_rng(1413)
+    b, s, emb_dim, h_idx, d_idx, c = 2, 80, 64, 4, 32, 4
+    rope = modeling_qwen3_8_flash_next.Qwen3_8RotaryEmbedding(
+        head_dim=64, partial_rotary_factor=0.5, rope_theta=10000.0, mrope_section=(6, 5, 5)
+    )
+    idx_f32 = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+        emb_dim=emb_dim,
+        index_n_heads=h_idx,
+        index_kv_heads=1,
+        index_head_dim=d_idx,
+        token_budget=16,
+        compress_ratio=c,
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(17),
+    )
+    for s_case, mc_case in ((12, None), (12, 2), (3, None), (3, 1), (70, None), (70, 4), (70, 5)):
+      x_c = jnp.array(rng.standard_normal((b, s_case, emb_dim)), dtype=jnp.float32)
+      pos_c = jnp.tile(jnp.arange(s_case, dtype=jnp.int32), (b, 1))
+      cos_c, sin_c = rope(x_c, pos_c)
+      _, blk_cd = idx_f32(x_c, (cos_c, sin_c), return_token_mask=True)
+      _, blk_ct = idx_f32(x_c, (cos_c, sin_c), return_token_mask=False, block_chunk_size=mc_case)
+      self.assertEqual(blk_ct.shape, (b, s_case, idx_f32.block_topk))
+      np.testing.assert_array_equal(np.asarray(blk_ct), np.asarray(blk_cd))
+
+    x = jnp.array(rng.standard_normal((b, s, emb_dim)), dtype=jnp.float32)
+    pos = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+    cos, sin = rope(x, pos)
+    gd_i, p_i, rest_i = nnx.split(idx_f32, nnx.Param, ...)
+    hlo_tiled = (
+        jax.jit(lambda pp, xi, ci, si: nnx.merge(gd_i, pp, rest_i)(xi, (ci, si), return_token_mask=False)[1])
+        .lower(p_i, x, cos, sin)
+        .compile()
+        .as_text()
+        or ""
+    )
+    hlo_dense = (
+        jax.jit(lambda pp, xi, ci, si: nnx.merge(gd_i, pp, rest_i)(xi, (ci, si), return_token_mask=True)[1])
+        .lower(p_i, x, cos, sin)
+        .compile()
+        .as_text()
+        or ""
+    )
+    self.assertIn("f32[2,80,4,20]", hlo_dense)
+    self.assertNotIn("f32[2,80,4,20]", hlo_tiled)
+    self.assertNotIn("f32[2,80,20]", hlo_tiled)
+    self.assertIn("f32[2,80,4,4]", hlo_tiled)
+
+    # Negative control: boundary-crossing winner in partial tail chunk (M=17, mc=4 -> block 16 in chunk 4).
+    s_nc, m_nc, mc_nc = 70, 17, 4
+    q_nc = jnp.zeros((b, s_nc, h_idx, d_idx), dtype=jnp.float32).at[:, :, :, 0].set(1.0)
+    bk_nc = jnp.full((b, m_nc, d_idx), 0.1, dtype=jnp.float32)
+    bk_nc = bk_nc.at[:, 4, 0].set(5.0).at[:, 16, 0].set(9.0)
+    bv_nc = jnp.ones((b, m_nc), dtype=bool)
+    gs_nc = jnp.broadcast_to(jnp.arange(m_nc, dtype=jnp.int32)[None, :] * c, (b, m_nc))
+    seg_nc = jnp.ones((b, s_nc), dtype=jnp.int32)
+    bseg_nc = jnp.ones((b, m_nc), dtype=jnp.int32)
+    _, ti_ok = modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+        q_nc,
+        bk_nc,
+        bv_nc,
+        bseg_nc,
+        gs_nc,
+        seg_nc,
+        compress_ratio=c,
+        index_head_dim=d_idx,
+        k_top=4,
+        block_chunk_size=mc_nc,
+    )
+    np.testing.assert_array_equal(np.asarray(ti_ok[:, -1, :2]), np.array([[16, 4], [16, 4]], dtype=np.int32))
+    bv_drop_tail = bv_nc.at[:, 16:].set(False)
+    _, ti_dropped = modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+        q_nc,
+        bk_nc,
+        bv_drop_tail,
+        bseg_nc,
+        gs_nc,
+        seg_nc,
+        compress_ratio=c,
+        index_head_dim=d_idx,
+        k_top=4,
+        block_chunk_size=mc_nc,
+    )
+    self.assertFalse(np.array_equal(np.asarray(ti_dropped[:, -1, :]), np.asarray(ti_ok[:, -1, :])))
+    self.assertNotIn(16, np.asarray(ti_dropped[:, -1, :]).tolist()[0])
+
+  def _check_qsa_tiled_indexer_outer_scan_remat_policies(self, policies: tuple[Any, ...]) -> None:
+    """Verifies outer `lax.scan` + remat policies emit zero stacked `[num_chunks, B, S, mc]` residuals."""
+    rng = np.random.default_rng(1417)
+    b, s_rm, emb_dim = 2, 48, 64
+    pos_rm = jnp.tile(jnp.arange(s_rm, dtype=jnp.int32), (b, 1))
+    seg_rm = jnp.ones((b, s_rm), dtype=jnp.int32).at[:, 24:].set(2)
+    attn_rm = modeling_qwen3_8_flash_next.Qwen3_8SparseAttention(
+        emb_dim,
+        4,
+        2,
+        32,
+        0.25,
+        10000.0,
+        (2, 1, 1),
+        2,
+        1,
+        32,
+        16,
+        4,
+        1e-6,
+        jnp.float32,
+        jnp.float32,
+        attention_kernel="flash",
+        rngs=nnx.Rngs(79),
+    )
+    attn_rm.indexer.block_chunk_size = 2  # M=12, mc=2 -> num_chunks=6
+    gd_rm, params_rm, rest_rm = nnx.split(attn_rm, nnx.Param, ...)
+    stacked_p = jax.tree.map(lambda a: jnp.stack([a, a], axis=0), params_rm)
+    x_rm = jnp.array(rng.standard_normal((b, s_rm, emb_dim)), dtype=jnp.float32)
+
+    bad_remat_toks = (
+        "f32[6,2,48",
+        "i32[6,2,48",
+        "s32[6,2,48",
+        "bool[6,2,48",
+        "pred[6,2,48",
+        "f32[2,48,2,12]",
+        "f32[2,48,12]",
+    )
+    for pol in policies:
+
+      def scanned_loss(h_in: jax.Array, sp_in: Any, pol_fn: Any = pol) -> jax.Array:
+        def body_fn(carry: jax.Array, p_slice: Any) -> tuple[jax.Array, None]:
+          @functools.partial(jax.checkpoint, policy=pol_fn, prevent_cse=True)
+          def _step(c_in: jax.Array, ps: Any) -> jax.Array:
+            mod = nnx.merge(gd_rm, ps, rest_rm)
+            out = mod(c_in, position_ids=pos_rm, segment_ids=seg_rm)
+            assert isinstance(out, jax.Array)
+            return c_in + out
+
+          return _step(carry, p_slice), None
+
+        h_out, _ = jax.lax.scan(body_fn, h_in, sp_in)
+        return jnp.sum(h_out)
+
+      jitted_grad = jax.jit(jax.grad(scanned_loss, argnums=(0, 1)))
+      lowered = jitted_grad.lower(x_rm, stacked_p)
+      lowered_str = lowered.as_text() or ""
+      hlo_str = lowered.compile().as_text() or ""
+      for bad_tok in bad_remat_toks:
+        self.assertNotIn(bad_tok, hlo_str)
+      for mlir_bad in ("tensor<6x2x48x", "tensor<2x48x2x12xf32>", "tensor<2x48x12xf32>"):
+        self.assertNotIn(mlir_bad, lowered_str)
+      _, g_params = jitted_grad(x_rm, stacked_p)
+      for leaf in jax.tree_util.tree_leaves(g_params["indexer"]):
+        self.assertEqual(float(jnp.max(jnp.abs(leaf))), 0.0)
+
+  def test_qsa_tiled_indexer_outer_scan_remat_save_and_offload(self):
+    """Verifies tiled QSA indexer outer scan + named save/offload remat policies."""
+    self._check_qsa_tiled_indexer_outer_scan_remat_policies(
+        (
+            jax.checkpoint_policies.save_only_these_names("query_proj"),
+            jax.checkpoint_policies.save_and_offload_only_these_names(
+                names_which_can_be_saved=[],
+                names_which_can_be_offloaded=["query_proj"],
+                offload_src="device",
+                offload_dst="pinned_host",
+            ),
+        )
+    )
+
+  def test_qsa_tiled_indexer_outer_scan_remat_nothing_and_everything(self):
+    """Verifies tiled QSA indexer outer scan + `nothing_saveable` and `everything_saveable` remat policies."""
+    self._check_qsa_tiled_indexer_outer_scan_remat_policies(
+        (
+            jax.checkpoint_policies.nothing_saveable,
+            jax.checkpoint_policies.everything_saveable,
+        )
+    )
+
+  def test_qsa_tiled_indexer_4device_sequence_sharding_hlo(self):
+    """Verifies tiled QSA indexer preserves length sharding with zero new collectives on 4-device CPU meshes."""
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires 4 devices.")
+    rng = np.random.default_rng(1419)
+    b, s, emb_dim, h_idx, d_idx, c = 2, 80, 64, 4, 32, 4  # M = 20 != d_idx // 2 (16)
+    idx = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+        emb_dim=emb_dim,
+        index_n_heads=h_idx,
+        index_kv_heads=1,
+        index_head_dim=d_idx,
+        token_budget=16,
+        compress_ratio=c,
+        dtype=jnp.float32,
+        weight_dtype=jnp.float32,
+        rngs=nnx.Rngs(29),
+    )
+    rope = modeling_qwen3_8_flash_next.Qwen3_8RotaryEmbedding(
+        head_dim=64, partial_rotary_factor=0.5, rope_theta=10000.0, mrope_section=(6, 5, 5)
+    )
+    x_ref = jnp.array(rng.standard_normal((b, s, emb_dim)), dtype=jnp.float32)
+    pos_ref = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+    cos_ref, sin_ref = rope(x_ref, pos_ref)
+    seg_ref = jnp.ones((b, s), dtype=jnp.int32).at[:, 44:].set(2)
+    _, blk_ref = idx(x_ref, (cos_ref, sin_ref), segment_ids=seg_ref, return_token_mask=True)
+    gd_i, p_i, rest_i = nnx.split(idx, nnx.Param, ...)
+    P = jax.sharding.PartitionSpec
+
+    def _count_ag(hlo: str) -> int:
+      return len(re.findall(r"=\s*[^=]*\ball-gather(?:-start)?\(", hlo))
+
+    def _count_ar(hlo: str) -> int:
+      return len(re.findall(r"=\s*[^=]*\ball-reduce(?:-start)?\(", hlo))
+
+    for axes, x_spec, expected_local_tile, forbidden_full in (
+        (("context", "tensor"), P(None, "context", None), "f32[2,40,4,4]", "f32[2,40,4,20]"),
+        (("fsdp", "expert"), P("fsdp", "expert", None), "f32[1,40,4,4]", "f32[1,40,4,20]"),
+    ):
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:4]).reshape(2, 2), axes)
+
+      def _ns(sp, m=mesh):
+        return jax.sharding.NamedSharding(m, sp)
+
+      seg_spec = P(x_spec[0], x_spec[1])
+      repl_x_spec = P(x_spec[0], None, None)
+      with jax.set_mesh(mesh):
+        x_s = jax.device_put(x_ref, _ns(x_spec))
+        cos_s = jax.device_put(cos_ref, _ns(x_spec))
+        sin_s = jax.device_put(sin_ref, _ns(x_spec))
+        seg_s = jax.device_put(seg_ref, _ns(seg_spec))
+        p_s = jax.tree.map(lambda a, ns_fn=_ns: jax.device_put(a, ns_fn(P())), p_i)
+
+        fn_tiled = jax.jit(
+            lambda pp, xi, ci, si, sgi: nnx.merge(gd_i, pp, rest_i)(
+                xi, (ci, si), segment_ids=sgi, return_token_mask=False, block_chunk_size=4
+            )[1]
+        )
+        fn_dense = jax.jit(
+            lambda pp, xi, ci, si, sgi: nnx.merge(gd_i, pp, rest_i)(
+                xi, (ci, si), segment_ids=sgi, return_token_mask=False, block_chunk_size=20
+            )[1]
+        )
+        fn_pos_ctrl = jax.jit(
+            lambda pp, xi, ci, si, sgi, rspec=repl_x_spec: nnx.merge(gd_i, pp, rest_i)(
+                jax.lax.with_sharding_constraint(xi, rspec),
+                (ci, si),
+                segment_ids=sgi,
+                return_token_mask=False,
+                block_chunk_size=4,
+            )[1]
+        )
+        blk_s = fn_tiled(p_s, x_s, cos_s, sin_s, seg_s)
+        np.testing.assert_array_equal(np.asarray(blk_s), np.asarray(blk_ref))
+
+        hlo_t = fn_tiled.lower(p_s, x_s, cos_s, sin_s, seg_s).compile().as_text() or ""
+        hlo_d = fn_dense.lower(p_s, x_s, cos_s, sin_s, seg_s).compile().as_text() or ""
+        hlo_pos = fn_pos_ctrl.lower(p_s, x_s, cos_s, sin_s, seg_s).compile().as_text() or ""
+
+        self.assertLessEqual(_count_ag(hlo_t), _count_ag(hlo_d))
+        self.assertLessEqual(_count_ar(hlo_t), _count_ar(hlo_d))
+        self.assertGreater(_count_ag(hlo_pos), _count_ag(hlo_t))
+        self.assertIn(expected_local_tile, hlo_t)
+        self.assertNotIn(forbidden_full, hlo_t)
+        self.assertIn(forbidden_full, hlo_d)
+
+  def test_qsa_tiled_indexer_4device_explicit_sharding_modes(self):
+    """Verifies `tiled_qsa_top_k` under `ShardMode.EXPLICIT` across 4-device axis combinations."""
+    if len(jax.devices()) < 4:
+      self.skipTest("Requires 4 devices.")
+    rng = np.random.default_rng(1421)
+    b, s, h_idx, d_idx, c = 2, 80, 4, 32, 4
+    P = jax.sharding.PartitionSpec
+    m_blk = s // c
+    q_e0 = jnp.array(rng.standard_normal((b, s, h_idx, d_idx)), dtype=jnp.bfloat16)
+    bk_e0 = jnp.array(rng.standard_normal((b, m_blk, d_idx)), dtype=jnp.bfloat16)
+    bv_e0 = jnp.ones((b, m_blk), dtype=bool)
+    gs_e0 = jnp.broadcast_to(jnp.arange(m_blk, dtype=jnp.int32)[None, :] * c, (b, m_blk))
+    bs_e0 = jnp.ones((b, m_blk), dtype=jnp.int32)
+    seg_e0 = jnp.ones((b, s), dtype=jnp.int32)
+    _, ti_ref = modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+        q_e0, bk_e0, bv_e0, bs_e0, gs_e0, seg_e0, compress_ratio=c, index_head_dim=d_idx, k_top=4, block_chunk_size=4
+    )
+
+    for expl_axes, q_sp, bk_sp, bm_sp, seg_sp in (
+        (
+            ("fsdp", "context"),
+            P("fsdp", "context", None, None),
+            P("fsdp", None, None),
+            P("fsdp", None),
+            P("fsdp", "context"),
+        ),
+        (("data", "tensor"), P("data", None, "tensor", None), P("data", None, None), P("data", None), P("data", None)),
+        (
+            ("data", "tensor"),
+            P("data", None, None, "tensor"),
+            P("data", None, "tensor"),
+            P("data", None),
+            P("data", None),
+        ),
+        (
+            ("context", "tensor"),
+            P(None, "context", "tensor", None),
+            P(None, None, None),
+            P(None, None),
+            P(None, "context"),
+        ),
+        (
+            ("context", "expert"),
+            P("expert", "context", None, None),
+            P("expert", "context", None),
+            P("expert", None),
+            P("expert", "context"),
+        ),
+    ):
+      mesh_expl = jax.sharding.Mesh(
+          np.array(jax.devices()[:4]).reshape(2, 2),
+          expl_axes,
+          axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+      )
+
+      def _ns_e(sp, m=mesh_expl):
+        return jax.sharding.NamedSharding(m, sp)
+
+      with jax.set_mesh(mesh_expl):
+        q_e = jax.device_put(q_e0, _ns_e(q_sp))
+        bk_e = jax.device_put(bk_e0, _ns_e(bk_sp))
+        bv_e = jax.device_put(bv_e0, _ns_e(bm_sp))
+        bs_e = jax.device_put(bs_e0, _ns_e(bm_sp))
+        gs_e = jax.device_put(gs_e0, _ns_e(bm_sp))
+        seg_e = jax.device_put(seg_e0, _ns_e(seg_sp))
+        _, ti_e = jax.jit(
+            lambda qq, kk, bv_i=bv_e, bs_i=bs_e, gs_i=gs_e, sg_i=seg_e: modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+                qq, kk, bv_i, bs_i, gs_i, sg_i, compress_ratio=c, index_head_dim=d_idx, k_top=4, block_chunk_size=4
+            )
+        )(q_e, bk_e)
+        np.testing.assert_array_equal(np.asarray(ti_e), np.asarray(ti_ref))
+        gq, gbk = jax.jit(
+            jax.grad(
+                lambda qq, kk, bv_i=bv_e, bs_i=bs_e, gs_i=gs_e, sg_i=seg_e: jnp.sum(
+                    modeling_qwen3_8_flash_next.tiled_qsa_top_k(
+                        qq,
+                        kk,
+                        bv_i,
+                        bs_i,
+                        gs_i,
+                        sg_i,
+                        compress_ratio=c,
+                        index_head_dim=d_idx,
+                        k_top=4,
+                        block_chunk_size=4,
+                    )[0]
+                ),
+                argnums=(0, 1),
+            )
+        )(q_e, bk_e)
+        self.assertEqual(gq.sharding.spec, q_sp)
+        self.assertEqual(gbk.sharding.spec, bk_sp)
+        self.assertEqual(float(jnp.max(jnp.abs(gq))), 0.0)
+        self.assertEqual(float(jnp.max(jnp.abs(gbk))), 0.0)
+
+  def test_qsa_tiled_indexer_default_off_lowered_hlo_identity(self):
+    """Verifies return_token_mask=True and single-chunk flash emit identical lowered HLO to untiled parent."""
+
+    def _norm_stablehlo(txt: str) -> str:
+      txt = re.sub(r"module @\S+", "module @jit_fn", txt)
+      return re.sub(r" loc\([^)]*\)", "", txt)
+
+    def _ref_parent_indexer(mod, hidden_states, position_embeddings, segment_ids=None, return_token_mask=True):
+      bsz, seq, _ = hidden_states.shape
+      cr = mod.compress_ratio
+      full_cos, full_sin = position_embeddings
+      eff_mod = mod
+      if not return_token_mask:
+        hidden_states = jax.lax.stop_gradient(hidden_states)
+        full_cos = jax.lax.stop_gradient(full_cos)
+        full_sin = jax.lax.stop_gradient(full_sin)
+        gd_m, p_m, r_m = nnx.split(mod, nnx.Param, ...)
+        eff_mod = nnx.merge(gd_m, jax.tree.map(jax.lax.stop_gradient, p_m), r_m)
+      curr_cos, curr_sin = full_cos[:, -seq:, :], full_sin[:, -seq:, :]
+      qk = eff_mod.index_qk_proj(hidden_states)
+      q_dim = mod.index_n_heads * mod.index_head_dim
+      q = eff_mod.q_layernorm(qk[..., :q_dim].reshape(bsz, seq, mod.index_n_heads, mod.index_head_dim))
+      q_rot = modeling_qwen3_8_flash_next.apply_rotary_pos_emb(q, cos=curr_cos, sin=curr_sin, unsqueeze_dim=2)
+      assert isinstance(q_rot, jax.Array)
+      raw_keys = qk[..., q_dim:].reshape(bsz, seq, mod.index_head_dim)
+      unpacked = segment_ids is None
+      num_blocks = max(1, seq // cr)
+      if return_token_mask:
+        if segment_ids is None:
+          segment_ids = jnp.ones((bsz, seq), dtype=jnp.int32)
+        same_doc = (segment_ids[:, :, None] == segment_ids[:, None, :]) & (segment_ids[:, :, None] != 0)
+        doc_start = jnp.argmax(same_doc, axis=-1)
+        local_pos, end_t = jnp.arange(seq)[None, :] - doc_start, jnp.clip(jnp.arange(seq) + cr - 1, 0, seq - 1)
+        is_block_start = (
+            (segment_ids != 0)
+            & ((local_pos % cr) == 0)
+            & ((jnp.arange(seq) + cr - 1 < seq)[None, :])
+            & (segment_ids[:, end_t] == segment_ids)
+        )
+        group_starts = jax.vmap(lambda mk: jnp.nonzero(mk, size=num_blocks, fill_value=0)[0])(is_block_start)
+        block_valid = jnp.arange(num_blocks)[None, :] < jnp.sum(is_block_start.astype(jnp.int32), axis=-1, keepdims=True)
+        block_seg_ids = jnp.take_along_axis(segment_ids, group_starts, axis=1)
+        block_token_idx = jnp.clip(group_starts[:, :, None] + jnp.arange(cr)[None, None, :], 0, seq - 1)
+        block_keys_raw = jax.vmap(lambda k, ix: k[ix])(raw_keys, block_token_idx)
+        pooled_keys = eff_mod.k_layernorm(jnp.mean(block_keys_raw.astype(jnp.float32), axis=2).astype(raw_keys.dtype))
+        cos_blk = jax.vmap(lambda cb, ix: cb[ix])(full_cos, group_starts)
+        sin_blk = jax.vmap(lambda sb, ix: sb[ix])(full_sin, group_starts)
+        res = modeling_qwen3_8_flash_next.apply_rotary_pos_emb(
+            pooled_keys[:, :, None, :], cos=cos_blk, sin=sin_blk, unsqueeze_dim=2
+        )
+        assert isinstance(res, jax.Array)
+        block_keys = res.squeeze(2)
+      else:
+        same_doc = None
+        if segment_ids is None:
+          segment_ids = jnp.ones((bsz, seq), dtype=jnp.int32)
+        # pylint: disable=protected-access
+        doc_start = (
+            jnp.zeros((bsz, seq), dtype=jnp.int32)
+            if unpacked
+            else modeling_qwen3_8_flash_next._compute_qsa_doc_start(segment_ids)
+        )
+        # pylint: enable=protected-access
+        local_pos, end_t = jnp.arange(seq)[None, :] - doc_start, jnp.clip(jnp.arange(seq) + cr - 1, 0, seq - 1)
+        is_block_start = (
+            (segment_ids != 0)
+            & ((local_pos % cr) == 0)
+            & ((jnp.arange(seq) + cr - 1 < seq)[None, :])
+            & (segment_ids[:, end_t] == segment_ids)
+        )
+        group_starts = jax.vmap(lambda mk: jnp.nonzero(mk, size=num_blocks, fill_value=0)[0])(is_block_start)
+        block_valid = jnp.arange(num_blocks)[None, :] < jnp.sum(is_block_start.astype(jnp.int32), axis=-1, keepdims=True)
+        block_seg_ids = jnp.take_along_axis(segment_ids, group_starts, axis=1)
+        block_token_idx = jnp.clip(group_starts[:, :, None] + jnp.arange(cr)[None, None, :], 0, seq - 1)
+        block_keys_raw = jnp.take_along_axis(raw_keys[:, :, None, :], block_token_idx[:, :, :, None], axis=1)
+        pooled_keys = eff_mod.k_layernorm(jnp.mean(block_keys_raw.astype(jnp.float32), axis=2).astype(raw_keys.dtype))
+        cos_blk = jnp.take_along_axis(full_cos, group_starts[:, :, None], axis=1)
+        sin_blk = jnp.take_along_axis(full_sin, group_starts[:, :, None], axis=1)
+        res = modeling_qwen3_8_flash_next.apply_rotary_pos_emb(
+            pooled_keys[:, :, None, :], cos=cos_blk, sin=sin_blk, unsqueeze_dim=2
+        )
+        assert isinstance(res, jax.Array)
+        block_keys = res.squeeze(2)
+
+      k_top = min(mod.block_topk, num_blocks)
+      raw_scores = jnp.einsum("bthd,bmd->bthm", q_rot.astype(jnp.float32), block_keys.astype(jnp.float32))
+      scores = jnp.sum(jax.nn.relu(raw_scores), axis=2) / jnp.sqrt(float(mod.index_head_dim))
+      valid_q_block = (
+          block_valid[:, None, :]
+          & (block_seg_ids[:, None, :] == segment_ids[:, :, None])
+          & ((group_starts + cr - 1)[:, None, :] <= jnp.arange(seq)[None, :, None])
+          & (segment_ids[:, :, None] != 0)
+      )
+      top_vals, top_indices = jax.lax.top_k(jnp.where(valid_q_block, scores, -1e9), k_top)
+      doc_local_idx = (jnp.take_along_axis(group_starts[:, None, :], top_indices, axis=2) - doc_start[:, :, None]) // cr
+      selected_block_indices = jnp.where(top_vals > -1e8, doc_local_idx, -1).astype(jnp.int32)
+      if mod.block_topk > k_top:
+        selected_block_indices = jnp.pad(
+            selected_block_indices, ((0, 0), (0, 0), (0, mod.block_topk - k_top)), constant_values=-1
+        )
+      if not return_token_mask:
+        return None, selected_block_indices
+      assert same_doc is not None
+      m_local = jnp.arange(num_blocks)[None, None, :]
+      in_topk = jnp.any(
+          (selected_block_indices[:, :, :, None] == m_local) & (selected_block_indices[:, :, :, None] >= 0), axis=2
+      )
+      ar_k, ar_q = jnp.arange(seq)[None, None, :], jnp.arange(seq)[None, :, None]
+      is_selected = jnp.take_along_axis(
+          in_topk, jnp.clip((ar_k - doc_start[:, :, None]) // cr, 0, num_blocks - 1), axis=-1
+      )
+      in_tail = ar_k >= (doc_start + ((jnp.arange(seq)[None, :] - doc_start + 1) // cr) * cr)[:, :, None]
+      token_mask = (same_doc & (ar_k <= ar_q) & (is_selected | in_tail))[:, None, :, :]
+      return token_mask, selected_block_indices
+
+    b, s, emb_dim, h_idx, d_idx, c = 2, 48, 64, 4, 32, 4  # num_blocks = 12 > block_topk = 4 > chunk = 2
+    idx = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+        emb_dim=emb_dim,
+        index_n_heads=h_idx,
+        index_kv_heads=1,
+        index_head_dim=d_idx,
+        token_budget=16,
+        compress_ratio=c,
+        dtype=jnp.bfloat16,
+        weight_dtype=jnp.bfloat16,
+        rngs=nnx.Rngs(7),
+    )
+    idx_init_chunk = modeling_qwen3_8_flash_next.Qwen3_8QSAIndexer(
+        emb_dim=emb_dim,
+        index_n_heads=h_idx,
+        index_kv_heads=1,
+        index_head_dim=d_idx,
+        token_budget=16,
+        compress_ratio=c,
+        block_chunk_size=2,
+        dtype=jnp.bfloat16,
+        weight_dtype=jnp.bfloat16,
+        rngs=nnx.Rngs(7),
+    )
+    rope = modeling_qwen3_8_flash_next.Qwen3_8RotaryEmbedding(
+        head_dim=64, partial_rotary_factor=0.5, rope_theta=10000.0, mrope_section=(6, 5, 5)
+    )
+    x = jnp.ones((b, s, emb_dim), dtype=jnp.bfloat16)
+    pos = jnp.tile(jnp.arange(s, dtype=jnp.int32), (b, 1))
+    cos, sin = rope(x, pos)
+    seg = jnp.ones((b, s), dtype=jnp.int32).at[:, 28:].set(2)
+    gd, params, rest = nnx.split(idx, nnx.Param, ...)
+    gd_ic, params_ic, rest_ic = nnx.split(idx_init_chunk, nnx.Param, ...)
+
+    hlo_default = _norm_stablehlo(
+        jax.jit(lambda p, xi, ci, si, sgi: nnx.merge(gd, p, rest)(xi, (ci, si), segment_ids=sgi, return_token_mask=True))
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_call_chunk2 = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: nnx.merge(gd, p, rest)(
+                xi, (ci, si), segment_ids=sgi, return_token_mask=True, block_chunk_size=2
+            )
+        )
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_init_chunk2 = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: nnx.merge(gd_ic, p, rest_ic)(xi, (ci, si), segment_ids=sgi, return_token_mask=True)
+        )
+        .lower(params_ic, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_ref_dense = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: _ref_parent_indexer(
+                nnx.merge(gd, p, rest), xi, (ci, si), segment_ids=sgi, return_token_mask=True
+            )
+        )
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_single_chunk = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: nnx.merge(gd, p, rest)(
+                xi, (ci, si), segment_ids=sgi, return_token_mask=False, block_chunk_size=12
+            )[1]
+        )
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_ref_nomask = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: _ref_parent_indexer(
+                nnx.merge(gd, p, rest), xi, (ci, si), segment_ids=sgi, return_token_mask=False
+            )[1]
+        )
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+    hlo_tiled_active = _norm_stablehlo(
+        jax.jit(
+            lambda p, xi, ci, si, sgi: nnx.merge(gd, p, rest)(xi, (ci, si), segment_ids=sgi, return_token_mask=False)[1]
+        )
+        .lower(params, x, cos, sin, seg)
+        .as_text()
+        or ""
+    )
+
+    self.assertEqual(hlo_default, hlo_ref_dense)
+    self.assertEqual(hlo_default, hlo_call_chunk2)
+    self.assertEqual(hlo_default, hlo_init_chunk2)
+    self.assertEqual(hlo_single_chunk, hlo_ref_nomask)
+    self.assertNotIn("stablehlo.while", hlo_default)
+    # Positive control: active tiled path (return_token_mask=False) emits stablehlo.while and differs from dense.
+    self.assertIn("stablehlo.while", hlo_tiled_active)
+    self.assertNotEqual(hlo_tiled_active, hlo_ref_nomask)
+
+    # Default Qwen3_8SparseAttention (attention_kernel='dense') lowered HLO must also be unaffected by block_chunk_size.
+    attn_def = self._make_jax_qsa(emb_dim=emb_dim, rng_seed=11, token_budget=16)
+    attn_c2 = self._make_jax_qsa(emb_dim=emb_dim, rng_seed=11, token_budget=16)
+    attn_c2.indexer.block_chunk_size = 2
+    x32 = jnp.ones((b, s, emb_dim), dtype=jnp.float32)
+    gd_a1, p_a1, r_a1 = nnx.split(attn_def, nnx.Param, ...)
+    gd_a2, p_a2, r_a2 = nnx.split(attn_c2, nnx.Param, ...)
+    hlo_attn_def = _norm_stablehlo(
+        jax.jit(lambda p, xi, pi, sgi: nnx.merge(gd_a1, p, r_a1)(xi, pi, segment_ids=sgi))
+        .lower(p_a1, x32, pos, seg)
+        .as_text()
+        or ""
+    )
+    hlo_attn_c2 = _norm_stablehlo(
+        jax.jit(lambda p, xi, pi, sgi: nnx.merge(gd_a2, p, r_a2)(xi, pi, segment_ids=sgi))
+        .lower(p_a2, x32, pos, seg)
+        .as_text()
+        or ""
+    )
+    self.assertEqual(hlo_attn_def, hlo_attn_c2)
+    self.assertNotIn("stablehlo.while", hlo_attn_def)
+
 
 # =================================================================================================
 # Sparse MoE block
@@ -3154,6 +3930,213 @@ class Qwen3_8PLETest(_SingleDeviceMeshTestCase):
 
 
 # =================================================================================================
+# Frozen PLE table storage precision
+# =================================================================================================
+
+
+def _ple_mini_kwargs(**overrides):
+  """Small `Qwen3_8NGramEmbedding` kwargs shared by the storage-dtype tests."""
+  kwargs = {
+      "eos_token_id": 3,
+      "vocab_size": 1000,
+      "ple_embed_dim": 64,
+      "heads_per_ngram": 2,
+      "ngram_vocab_size_base": 100,
+      "make_ngram_vocab_size_divisible_by": 16,
+  }
+  kwargs.update(overrides)
+  return kwargs
+
+
+def _adam_moment_state(opt_state):
+  """The AdamW `ScaleByAdamState` inside `opt_state`, wherever optax nested it."""
+  found = []
+
+  def _walk(node):
+    if isinstance(node, optax.ScaleByAdamState):
+      found.append(node)
+    elif isinstance(node, (tuple, list)):
+      for child in node:
+        _walk(child)
+    elif isinstance(node, dict):
+      for child in node.values():
+        _walk(child)
+    else:
+      for key in ("inner_states", "inner_state"):
+        inner = getattr(node, key, None)
+        if isinstance(inner, dict):
+          for child in inner.values():
+            _walk(child)
+        elif inner is not None:
+          _walk(inner)
+
+  _walk(opt_state)
+  assert len(found) == 1, f"expected one AdamW moment state, found {len(found)}"
+  return found[0]
+
+
+@pytest.mark.cpu_only
+class Qwen3_8PLEFrozenStorageDtypeTest(absltest.TestCase):
+  """The frozen PLE table is created at compute precision, with no fp32 copy and unchanged lookups.
+
+  The table is an `UntrainableParam`: never updated, so it needs no fp32 master copy. Creating it at
+  `dtype` halves a 51.2B-parameter table (190.74 -> 95.37 GiB) without ever allocating the fp32 one,
+  and changes no looked-up value: `jnp.take` is pure indexing and `astype` rounds element-wise, so
+  `round(take(t, ids)) == take(round(t), ids)`.
+  """
+
+  _IDS = jnp.array([[10, 20, 3, 40, 50, 60, 3, 70], [5, 3, 15, 25, 35, 45, 55, 65]], dtype=jnp.int32)
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.config = _get_mini_config(
+        dtype="bfloat16",
+        weight_dtype="float32",
+        base_num_decoder_layers=4,
+        num_experts=2,
+        num_experts_per_tok=2,
+        index_select_budget=64,
+        skip_jax_distributed_system=True,
+    )
+    cls.model = m3_models.create_model(cls.config, mesh=None)
+    cls.ple_path = "decoder/layers_1/ple/ple_embedding/ngram_embedding/embedding"
+
+  @classmethod
+  def tearDownClass(cls):
+    del cls.model, cls.config
+    super().tearDownClass()
+
+  def _new_table(self):
+    return modeling_qwen3_8_flash_next.Qwen3_8NGramEmbedding(
+        **_ple_mini_kwargs(), dtype=jnp.bfloat16, weight_dtype=jnp.float32, rngs=nnx.Rngs(42)
+    )
+
+  def _fp32_table(self, shape, seed: int = 0):
+    """A genuine fp32 table: values bf16 cannot represent exactly."""
+    return jnp.asarray(np.random.default_rng(seed).standard_normal(shape), jnp.float32)
+
+  def _fp32_storage_reference(self, emb, fp32_table):
+    """The pre-fix layout: the table held in fp32, which `nnx.Embed.__call__` promotes to `dtype`."""
+    ref = nnx.Embed(
+        emb.padded_vocab_size,
+        emb.ple_embed_dim // emb.ngram_heads,
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.float32,
+        rngs=nnx.Rngs(0),
+    )
+    ref.embedding = UntrainableParam(fp32_table)
+    return ref
+
+  def _install_bf16_table(self, emb, fp32_table):
+    """The post-fix layout: the same values, already narrowed to `dtype`."""
+    emb.ngram_embedding.embedding = UntrainableParam(jnp.asarray(fp32_table, dtype=jnp.bfloat16))
+
+  def _mini_table(self):
+    """The table of the mini-twin model built with `dtype=bfloat16`, `weight_dtype=float32`."""
+    flat = {"/".join(str(key) for key in path): var for path, var in nnx.to_flat_state(nnx.state(self.model))}
+    return flat[self.ple_path].get_raw_value()
+
+  def test_table_is_stored_at_compute_dtype(self):
+    emb = self._new_table()
+    table = emb.ngram_embedding.embedding.get_raw_value()
+
+    self.assertEqual(table.dtype, jnp.bfloat16)
+    self.assertEqual(table.shape, (432, 16))
+    self.assertEqual(self._mini_table().dtype, jnp.bfloat16)
+
+  def test_table_is_created_at_compute_dtype_with_no_fp32_copy(self):
+    """The initializer is asked for `dtype`, so the fp32 table is never allocated, not even transiently."""
+    emb = self._new_table()
+    ngram = emb.ngram_embedding
+    table_shape = tuple(ngram.embedding.get_raw_value().shape)
+
+    self.assertEqual(jnp.dtype(ngram.param_dtype), jnp.bfloat16)
+    param_leaves = [var.get_raw_value() for _, var in nnx.to_flat_state(nnx.state(emb, nnx.Param))]
+    self.assertEqual(len(param_leaves), 1)
+    self.assertEqual(jnp.dtype(param_leaves[0].dtype), jnp.bfloat16)
+    arrays = [var.get_raw_value() for _, var in nnx.to_flat_state(nnx.state(emb))]
+    table_shaped = [x for x in arrays if hasattr(x, "shape") and tuple(x.shape) == table_shape]
+    self.assertEqual(len(table_shaped), 1)
+    self.assertEqual(jnp.dtype(table_shaped[0].dtype), jnp.bfloat16)
+
+  def test_lookup_is_bit_identical_to_the_fp32_storage_layout(self):
+    emb = self._new_table()
+    fp32_table = self._fp32_table(emb.ngram_embedding.embedding.get_raw_value().shape)
+    ref = self._fp32_storage_reference(emb, fp32_table)
+    self._install_bf16_table(emb, fp32_table)
+    ngram_ids = emb.compute_ngram_ids(self._IDS)
+    old = modeling_qwen3_8_flash_next._frozen_embed_lookup(ref, ngram_ids)  # pylint: disable=protected-access
+    old = old.reshape(self._IDS.shape[0], -1, emb.ple_embed_dim)
+    new = emb(self._IDS)
+
+    self.assertEqual(new.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(new, np.float32), np.asarray(old, np.float32))
+
+  def test_ple_layer_output_is_bit_identical_to_the_fp32_storage_layout(self):
+    kwargs = {
+        "eos_token_id": 3,
+        "emb_dim": 16,
+        "vocab_size": 1000,
+        "ple_embed_dim": 32,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 100,
+        "make_ngram_vocab_size_divisible_by": 16,
+    }
+    new_layer = modeling_qwen3_8_flash_next.Qwen3_8PLELayer(
+        dtype=jnp.bfloat16, weight_dtype=jnp.float32, rngs=nnx.Rngs(0), **kwargs
+    )
+    old_layer = modeling_qwen3_8_flash_next.Qwen3_8PLELayer(
+        dtype=jnp.bfloat16, weight_dtype=jnp.float32, rngs=nnx.Rngs(0), **kwargs
+    )
+    # Same table values on both, held in fp32 on `old_layer` (the pre-fix layout) and in bf16 on `new_layer`.
+    fp32_table = self._fp32_table(new_layer.ple_embedding.ngram_embedding.embedding.get_raw_value().shape)
+    old_layer.ple_embedding.ngram_embedding.embedding = UntrainableParam(fp32_table)
+    self._install_bf16_table(new_layer.ple_embedding, fp32_table)
+
+    hidden = jnp.asarray(np.random.default_rng(0).standard_normal((2, 8, 4 * 16)), jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(new_layer(hidden, self._IDS), np.float32),
+        np.asarray(old_layer(hidden, self._IDS), np.float32),
+    )
+
+  def test_only_the_ple_table_leaves_weight_dtype(self):
+    flat = {"/".join(str(key) for key in path): var for path, var in nnx.to_flat_state(nnx.state(self.model))}
+    dtypes = {name: jnp.dtype(var.get_raw_value().dtype) for name, var in flat.items() if isinstance(var, nnx.Param)}
+
+    self.assertEqual({name for name, dt in dtypes.items() if dt != jnp.float32}, {self.ple_path})
+    for name in (
+        "decoder/token_embedder/embedding",
+        "lm_head/kernel",
+        "decoder/layers_0/linear_attn/in_proj_qkv/kernel",
+        "decoder/layers_0/mlp/experts/gate_up_proj",
+        "decoder/layers_1/ple/key_proj/kernel",
+    ):
+      self.assertEqual(dtypes[name], jnp.float32, name)
+
+  def test_frozen_semantics_and_checkpoint_collection_are_unchanged(self):
+    flat = {"/".join(str(key) for key in path): var for path, var in nnx.to_flat_state(nnx.state(self.model))}
+    ple_var = flat[self.ple_path]
+    table_shape = tuple(ple_var.get_raw_value().shape)
+
+    self.assertIsInstance(ple_var, UntrainableParam)
+    self.assertEqual(variable_collection_name(type(ple_var)), "params")
+    self.assertEqual(optimizers.untrainable_paths(self.model), frozenset({self.ple_path}))
+
+    _, params, _ = nnx.split(self.model, nnx.Param, ...)
+    tx = optimizers.freeze_params(optax.adamw(1e-3, weight_decay=0.1), optimizers.untrainable_paths(self.model))
+    opt_state = tx.init(params)
+    moments = _adam_moment_state(opt_state)
+    slots = {"/".join(str(key) for key in path): var for path, var in nnx.to_flat_state(moments.mu)}
+    frozen_slot = slots[self.ple_path]
+    self.assertIsInstance(
+        frozen_slot.get_raw_value() if isinstance(frozen_slot, nnx.Variable) else frozen_slot, optax.MaskedNode
+    )
+    state_shapes = {tuple(x.shape) for x in jax.tree.leaves(opt_state) if hasattr(x, "shape")}
+    self.assertNotIn(table_shape, state_shapes)
+
+
+# =================================================================================================
 # Decoder backbone, scan parity, and m3 registration
 # =================================================================================================
 
@@ -3311,12 +4294,9 @@ class Qwen3_8BackboneTest(_SingleDeviceMeshTestCase):
     s2 = cmask.at[:, 4:].set(2)
     np.testing.assert_allclose(fwd(mu, toks, None, s2), fwd(ms, toks, None, s2), atol=5e-5, rtol=1e-5)
 
-    logits_hs, pre_mixer = _jit_forward(return_hidden_states=True)(mu, toks, pos, cmask)
-    self.assertEqual(pre_mixer.shape, (1, 8, int(cu.hc_count) * int(cu.emb_dim)))
-    np.testing.assert_allclose(
-        mu.lm_head(mu.decoder.hyper_connection_mixer.mix_input(pre_mixer)), logits_hs, atol=1e-5, rtol=1e-5
-    )
-    np.testing.assert_allclose(logits_hs, lu, atol=1e-5, rtol=1e-5)
+    h = _jit_forward(return_hidden_states=True)(mu, toks, pos, cmask)
+    self.assertEqual(h.shape, (1, 8, int(cu.emb_dim)))
+    np.testing.assert_allclose(mu.lm_head(h), lu, atol=1e-5, rtol=1e-5)
 
   def test_scanned_vs_unscanned_bfloat16_parity(self):
     """Verifies scanned vs unscanned parity under bfloat16."""
@@ -3596,6 +4576,18 @@ def _create_mini_config(
       "qsa_indexer_mask": "gather",
       "qsa_attention_kernel": "dense",
       "ple_layer_ids": [],
+      # Kernel-selection switches ported in the 2026-12-13 MFU session (defaults; C1 patches 01-04 and
+      # C2 patches k1-k5). The mini test config is a SimpleNamespace, so every field consumed by the
+      # model must be declared here for AGENTS.md fail-fast `config.<field>` reads.
+      "moe_gate_up_3d": False,
+      "moe_fsdp_on_experts": False,
+      "moe_lean_dispatch": False,
+      "ple_table_gather_layout": False,
+      "gdn_two_phase": False,
+      "qsa_indexer_local_idx": "gather",
+      "qsa_indexer_prefix_no_inner_padding": False,
+      "hc_kernel": "jax",
+      "moe_lean_bf16_expert_out": False,
   }
   base.update(kwargs)
   return types.SimpleNamespace(**base)
@@ -3960,8 +4952,10 @@ class Qwen3_8MTPLossTest(_SingleDeviceMeshTestCase):
       modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(_create_mini_config(mtp_num_layers=2), rngs=nnx.Rngs(params=0))
     model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(_create_mini_config(), rngs=nnx.Rngs(params=0))
     toks = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
-    with self.assertRaises(ValueError):
-      model(toks, return_mtp=True, return_hidden_states=True)
+    cfg = _create_mini_config()
+    mtp_logits, h = model(toks, return_mtp=True, return_hidden_states=True)
+    self.assertEqual(h.shape, (1, 4, int(cfg.emb_dim)))
+    self.assertEqual(mtp_logits.shape[-1], int(cfg.vocab_size))
 
     block = modeling_qwen3_8_flash_next.Qwen3_8MTPBlock(_create_mini_config(), rngs=nnx.Rngs(params=0))
     with self.assertRaises(ValueError):

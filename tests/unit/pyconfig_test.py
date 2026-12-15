@@ -2087,5 +2087,61 @@ class ShouldSkipDefaultJaxCacheTest(unittest.TestCase):
     self.assertEqual(set_cache_dir.call_args_list, [mock.call(os.path.expanduser(self._DEFAULT_CACHE))])
 
 
+class M3RegistryLayerOverrideTest(unittest.TestCase):
+  """A layer-count trim of an m3 registry model must not require `override_model_config=True`.
+
+  `override_model_config=True` skips `validate_no_keys_overridden_twice` for every key, so trimming the preset to 8
+  layers has to go through the registry preset's own re-validation instead. The trimmed value still has to satisfy
+  `Qwen3_8FlashNextConfig._validate_qwen3_8_invariants`, and every other key keeps its conflict check.
+  """
+
+  def _init(self, cli=(), **kwargs):
+    return pyconfig.initialize(
+        [os.path.join(MAXTEXT_PKG_DIR, "train.py"), get_test_config_path(), *cli],
+        skip_jax_distributed_system=True,
+        model_name="qwen3.8-flash-next",
+        **kwargs,
+    )
+
+  def test_eight_layer_trim_without_override_model_config(self):
+    config = self._init(base_num_decoder_layers=8)
+    self.assertEqual(config.base_num_decoder_layers, 8)
+    self.assertEqual(config.num_decoder_layers, 8)
+    # The trimmed stack still satisfies the family invariants: 8 % 4 == 0 and ple_layer_id=1 < 8.
+    self.assertEqual(config.inhomogeneous_layer_cycle_interval, 4)
+    self.assertEqual(config.ple_layer_id, 1)
+    self.assertLess(config.ple_layer_id, config.base_num_decoder_layers)
+
+  def test_eight_layer_trim_from_cli_string_form(self):
+    config = self._init(cli=("base_num_decoder_layers=8",))
+    self.assertEqual(config.base_num_decoder_layers, 8)
+
+  def test_other_key_conflicts_are_still_rejected(self):
+    """The whole point of the registry entry: trimming layers must not disable the conflict check."""
+    with self.assertRaisesRegex(ValueError, r"Keys \['vocab_size'\] are overridden by both model config"):
+      self._init(base_num_decoder_layers=8, vocab_size=1234)
+
+  def test_default_layer_count_is_unchanged(self):
+    config = self._init()
+    self.assertEqual(config.base_num_decoder_layers, 48)
+    self.assertEqual(config.num_decoder_layers, 48)
+
+  def test_preset_value_still_passes(self):
+    config = self._init(base_num_decoder_layers=48)
+    self.assertEqual(config.base_num_decoder_layers, 48)
+
+  def test_invalid_layer_count_is_rejected_with_key_and_value(self):
+    with self.assertRaisesRegex(ValueError, r"(?s)base_num_decoder_layers=6.*num_hidden_layers \(6\)"):
+      self._init(base_num_decoder_layers=6)
+
+  def test_invalid_layer_count_from_cli_is_rejected(self):
+    with self.assertRaisesRegex(ValueError, r"(?s)base_num_decoder_layers=6.*num_hidden_layers \(6\)"):
+      self._init(cli=("base_num_decoder_layers=6",))
+
+  def test_override_model_config_escape_hatch_is_unchanged(self):
+    config = self._init(base_num_decoder_layers=8, override_model_config=True)
+    self.assertEqual(config.base_num_decoder_layers, 8)
+
+
 if __name__ == "__main__":
   unittest.main()

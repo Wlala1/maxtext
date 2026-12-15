@@ -117,6 +117,10 @@ reuse_example_batch: 0 # for testing tpu performance, this options repeated uses
 
 
 metrics_file: "" # for testing, local file that stores scalar metrics. if empty, no metrics are written.
+# Dense BF16 peak TFLOPs per JAX device, the denominator of `perf/mfu` (see metric_logger.py).
+# None keeps the null-peak convention: the peak is undecided and `perf/mfu` is not reported.
+# Set a positive number to report it, e.g. TPU7x: 2307 BF16 TFLOPs per chip / 2 TensorCores = 1153.5.
+mfu_peak_tflops_per_device: None
 # if true save metrics such as loss and tflops to gcs in {base_output_directory}/{run_name}/metrics/
 gcs_metrics: false
 
@@ -336,6 +340,12 @@ moe_quant_dtype: "bf16"
 # Fake-quantize high-precision routed-MoE expert weights to this dtype in training ("bf16" = off, "fp8", "fp4"),
 # with straight-through gradients, to match a rollout with the same rollout_moe_dtype.
 moe_fake_quant_dtype: "bf16"
+# Per-device budget (GiB) for routed-expert weights left unsharded because neither expert nor tensor parallelism is
+# enabled on a multi-device mesh; the gmm_v2/tokamax executor then all-gathers them back to full size on every device.
+# 8.0 GiB is ~8.5% of a tpu7x device's 94.74 GiB usable HBM: far above any real tiny/small config (the 4-layer
+# qwen3.8-flash-next-mini twin is ~0.018 GiB resident) and far below the 225 GiB an 8-layer qwen3.8-flash-next needs.
+# null disables the check.
+moe_unsharded_expert_weight_limit_gib: 8.0
 # Legacy aliases of moe_quant_dtype: "fp8" and moe_fake_quant_dtype: "fp8".
 fp8_moe: false
 fp8_moe_fake_quant: false

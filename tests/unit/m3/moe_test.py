@@ -21,6 +21,7 @@ import os
 import re
 from types import SimpleNamespace
 import contextlib
+from io import StringIO
 from unittest import mock
 
 from absl.testing import absltest
@@ -2429,10 +2430,18 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         index_select_block_size=2,
         qsa_indexer_mask="gather",
         qsa_attention_kernel="dense",
+        hc_kernel="jax",
+        gdn_two_phase=False,
+        qsa_indexer_local_idx="gather",
+        qsa_indexer_prefix_no_inner_padding=False,
+        moe_lean_bf16_expert_out=False,
         mlp_dim=8,
         moe_mlp_dim=8,
+        moe_gate_up_3d=False,
         num_experts=4,
+        moe_fsdp_on_experts=False,
         num_experts_per_tok=2,
+        moe_lean_dispatch=False,
         norm_topk_prob=True,
         routed_scaling_factor=1.0,
         use_ple_layer=True,
@@ -2447,6 +2456,7 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
         split_ngram_parts=2,
         ple_conv_kernel_size=2,
         ple_seed=7,
+        ple_table_gather_layout=False,
         scan_layers=scan_layers,
         remat_policy="none",
         mtp_num_layers=1,
@@ -3695,6 +3705,394 @@ class UngatedExpertTest(parameterized.TestCase):
     float_ag = [ln for ln in hlo.splitlines() if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[[0-9,]+\]", ln)]
     self.assertEmpty(float_ag, msg=f"Expected zero float weight all-gather on EP={ep}, TP={tp}; got {float_ag}")
 
+def _jaxpr_eqs(jaxpr):
+  """Yields every equation of `jaxpr`, descending into nested jaxprs (cond branches, scan/remat bodies)."""
+  jaxpr_type = type(jaxpr)
+  pending = [jaxpr]
+  while pending:
+    node = pending.pop()
+    if isinstance(node, jaxpr_type):
+      for eq in node.eqns:
+        yield eq
+        pending.append(eq.params)
+    elif isinstance(node, dict):
+      pending.extend(node.values())
+    elif isinstance(node, (tuple, list)):
+      pending.extend(node)
+
+
+def _jaxpr_scan_lengths(jaxpr) -> list[int]:
+  """Collects the static `length` of every `scan` equation in `jaxpr`, including nested ones."""
+  return [eq.params["length"] for eq in _jaxpr_eqs(jaxpr) if eq.primitive.name == "scan"]
+
+
+def _jaxpr_count_primitive(jaxpr, name: str) -> int:
+  """Counts equations of primitive `name` in `jaxpr`, including nested ones."""
+  return sum(1 for eq in _jaxpr_eqs(jaxpr) if eq.primitive.name == name)
+
+
+class MoEOverflowRoundsStructureTest(parameterized.TestCase):
+  """Verifies the EP overflow rounds: unrolled leading conditionals, then the fixed-length fallback `lax.scan`."""
+
+  # Every slot from all 4 EP ranks targets experts 0 and 1 of EP rank 0, i.e. a 4.0x load on that rank.
+  FULL_SKEW_IDX = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
+
+  @staticmethod
+  def _executor(dbf):
+    return m3_moe.MoEExecutor(
+        kind="tokamax",
+        batch="expert",
+        experts="expert",
+        mlp="tensor",
+        dropless_buffer_factor=dbf,
+    )
+
+  @staticmethod
+  def _inputs():
+    x, weights, _, _ = _make_routing_inputs(batch=4, length=8, embed=16, num_experts=8, top_k=2)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=8, embed=16, mlp=12)
+    target = jax.random.normal(jax.random.PRNGKey(161), x.shape, dtype=jnp.float32)
+    return x, weights, wi_0, wi_1, wo, target
+
+  def test_full_skew_four_rounds_match_dense_across_unrolled_and_fallback_rounds(self):
+    """dbf=1.0 => `recv_buf_len == num_slots`, so the 4.0x skew needs the first dispatch + 3 overflow rounds.
+
+    The rounds are the unrolled second and third rounds and one round of the fallback scan; dropping any of them
+    would leave tokens undelivered and break the match with DENSE.
+    """
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    idx = self.FULL_SKEW_IDX
+    stats = m3_moe.compute_ep_overflow_stats(idx, num_experts=8, ep_size=4, dropless_buffer_factor=1.0)
+    self.assertTrue(stats["overflow_triggered"])
+    self.assertEqual(stats["overflow_rounds"], 3)
+    self.assertEqual(stats["tokens_dropped"], 0)
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+
+    def _sep_loss(ex):
+      def _fn(x_in, w_in, w0, w1, w_out):
+        y = m3_moe.routed_experts(x_in, w_in, idx, w0, w1, w_out, executor=ex)
+        return jnp.sum((y - target) ** 2)
+
+      return _fn
+
+    def _fused_loss(ex):
+      def _fn(x_in, w_in, w_gu, w_out):
+        y = m3_moe.routed_experts_fused(x_in, w_in, idx, w_gu, w_out, executor=ex)
+        return jnp.sum((y - target) ** 2)
+
+      return _fn
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    ex_test = self._executor(1.0)
+    sep_args = (x, weights, wi_0, wi_1, wo)
+    fused_args = (x, weights, jnp.concatenate([wi_0, wi_1], axis=-1), wo)
+    for make_loss, args in ((_sep_loss, sep_args), (_fused_loss, fused_args)):
+      argnums = tuple(range(len(args)))
+      ep_value_and_grad = jax.jit(jax.value_and_grad(make_loss(ex_test), argnums=argnums))
+      dense_value_and_grad = jax.jit(jax.value_and_grad(make_loss(m3_moe.DENSE), argnums=argnums))
+      ref_loss, ref_grads = dense_value_and_grad(*args)
+      with jax.set_mesh(mesh):
+        got_loss, got_grads = ep_value_and_grad(*args)
+      np.testing.assert_allclose(np.asarray(got_loss), np.asarray(ref_loss), rtol=1e-4, atol=1e-4)
+      for g_got, g_ref in zip(got_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+
+  # `dbf` gives `max_overflow_rounds == ceil(ep_size / dbf) - 1`. `patch_unrolled` replaces `_OVERFLOW_UNROLLED_ROUNDS`
+  # for the trace, `unrolled` is the value then in effect. The scan only covers the rounds left after the unrolled
+  # ones, so a program has exactly one scan of length `overflow_rounds - unrolled`, and none when nothing is left.
+  @parameterized.named_parameters(
+      ("one_round_dbf_2", 2.0, None, 2, 1),
+      ("two_rounds_dbf_1p5", 1.5, None, 2, 2),
+      ("three_rounds_dbf_1", 1.0, None, 2, 3),
+      ("three_rounds_dbf_1_unrolled_1", 1.0, 1, 1, 3),
+  )
+  def test_overflow_rounds_jaxpr_structure(self, dbf, patch_unrolled, unrolled, overflow_rounds):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+
+    def _loss(x_in, w_in, w_gu_in, w_out):
+      y = m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=self._executor(dbf))
+      return jnp.sum((y - target) ** 2)
+
+    args = (x, weights, w_gu, wo)
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    unrolled_patch = (
+        mock.patch.object(m3_moe, "_OVERFLOW_UNROLLED_ROUNDS", patch_unrolled)
+        if patch_unrolled
+        else contextlib.nullcontext()
+    )
+    with jax.set_mesh(mesh), unrolled_patch:
+      forward_jaxpr = jax.make_jaxpr(_loss)(*args)
+      grad_jaxpr = jax.make_jaxpr(jax.value_and_grad(_loss))(*args)
+
+    fallback_rounds = overflow_rounds - unrolled
+    expected_scan_lengths = [fallback_rounds] if fallback_rounds > 0 else []
+    self.assertEqual(_jaxpr_scan_lengths(forward_jaxpr), expected_scan_lengths)
+    grad_scan_lengths = _jaxpr_scan_lengths(grad_jaxpr)
+    self.assertEqual(bool(grad_scan_lengths), bool(expected_scan_lengths))
+    self.assertEqual(set(grad_scan_lengths), set(expected_scan_lengths))
+
+  def _debug_overflow_run(self, enabled):
+    """Traces and runs the full-skew loss + gradient (dbf=1.0) with `MAXTEXT_MOE_DEBUG_OVERFLOW` on or off."""
+    x, weights, wi_0, wi_1, wo, target = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+
+    def _loss(x_in, w_in, w_gu_in, w_out):
+      y = m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=self._executor(1.0))
+      return jnp.sum((y - target) ** 2)
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    env = {"MAXTEXT_MOE_DEBUG_OVERFLOW": "1"} if enabled else {}
+    with jax.set_mesh(mesh), mock.patch.dict(os.environ, env, clear=False):
+      if not enabled:
+        os.environ.pop("MAXTEXT_MOE_DEBUG_OVERFLOW", None)
+      # jax reuses the first trace of a function with these shapes, whatever the environment held when it was built.
+      jax.clear_caches()
+      forward_jaxpr = jax.make_jaxpr(_loss)(x, weights, w_gu, wo)
+      grad_jaxpr = jax.make_jaxpr(jax.value_and_grad(_loss))(x, weights, w_gu, wo)
+      printed = StringIO()
+      with contextlib.redirect_stdout(printed):
+        loss, grads = jax.jit(jax.value_and_grad(_loss))(x, weights, w_gu, wo)
+        jax.block_until_ready(grads)
+    debug_prints = tuple(_jaxpr_count_primitive(jaxpr, "debug_print") for jaxpr in (forward_jaxpr, grad_jaxpr))
+    lines = [line for line in printed.getvalue().splitlines() if "[moe-overflow]" in line]
+    return debug_prints, lines, np.asarray(loss), [np.asarray(g) for g in grads]
+
+  def test_debug_overflow_print_is_opt_in_and_leaves_values_unchanged(self):
+    """The variable adds `debug_print` equations and printed lines only when set; loss and gradients are identical."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    off_prints, off_lines, off_loss, off_grads = self._debug_overflow_run(enabled=False)
+    on_prints, on_lines, on_loss, on_grads = self._debug_overflow_run(enabled=True)
+
+    self.assertEqual(off_prints, (0, 0))
+    self.assertEqual(off_lines, [])
+    # One print site for the first dispatch and one per overflow round, unrolled or inside the scan.
+    self.assertEqual(on_prints[0], 1 + 3)
+    self.assertGreater(on_prints[1], on_prints[0])
+    self.assertNotEmpty(on_lines)
+    # The first dispatch (64 rows for a 16-row buffer) sits outside the checkpointed rounds: one line per device.
+    first_dispatch_re = re.compile(
+        r"^\[moe-overflow\] ep_size=4 buf_len=16 incoming_max=64 incoming_mean=16(\.0)? "
+        r"slots_in=16 leftover=(0|16) overflow=True$"
+    )
+    self.assertEqual(sum(bool(first_dispatch_re.match(line)) for line in on_lines), len(jax.devices()))
+    # The backward pass recomputes the checkpointed overflow rounds, which prints again for linearization inputs.
+    self.assertGreater(len(on_lines), len(jax.devices()))
+    np.testing.assert_array_equal(on_loss, off_loss)
+    for g_on, g_off in zip(on_grads, off_grads):
+      np.testing.assert_array_equal(g_on, g_off)
+
+  # dbf=1.0: the 4.0x skew needs the first dispatch + 3 overflow rounds. dbf=0.0: unbounded buffer, never clamps.
+  @parameterized.named_parameters(("bounded_four_rounds", 1.0, 4), ("unbounded", 0.0, 0))
+  def test_debug_overflow_print_is_one_line_per_executed_round(self, dbf, expected_rounds):
+    """A forward-only run prints exactly one line per executed round and device, so the round count can be read off."""
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    x, weights, wi_0, wi_1, wo, _ = self._inputs()
+    w_gu = jnp.concatenate([wi_0, wi_1], axis=-1)
+    executor = self._executor(dbf)
+
+    def _forward(x_in, w_in, w_gu_in, w_out):
+      return m3_moe.routed_experts_fused(x_in, w_in, self.FULL_SKEW_IDX, w_gu_in, w_out, executor=executor)
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
+    with jax.set_mesh(mesh), mock.patch.dict(os.environ, {"MAXTEXT_MOE_DEBUG_OVERFLOW": "1"}, clear=False):
+      jax.clear_caches()
+      printed = StringIO()
+      with contextlib.redirect_stdout(printed):
+        jax.jit(_forward)(x, weights, w_gu, wo).block_until_ready()
+    lines = [line for line in printed.getvalue().splitlines() if "[moe-overflow]" in line]
+    self.assertEqual(len(lines), expected_rounds * len(jax.devices()))
+
+
+class ShardedGmmExpertWeightBudgetTest(parameterized.TestCase):
+  """`gmm_v2`/`tokamax` refuse configurations whose unsharded routed-expert weights blow the per-device budget.
+
+  With EP=1 and TP=1 the executor's `shard_map` specs leave all four expert-weight axes unsharded, so the
+  FSDP-sharded routed-expert weights are all-gathered back to full size and every device holds them in full. Upstream
+  documents that as legal-but-costly, so the gate is about the cost: it only fires when the resident bytes exceed
+  `moe_unsharded_expert_weight_limit_gib`.
+  """
+
+  # 8-layer qwen3.8-flash-next shape: 512 experts x 2560 x 640, 8 decoder layers + 1 MTP layer, bf16 master weights.
+  _Q38_8L = {
+      "num_experts": 512,
+      "emb_dim": 2560,
+      "moe_mlp_dim": 640,
+      "num_decoder_layers": 8,
+      "mtp_num_layers": 1,
+      "weight_dtype": "bfloat16",
+  }
+  # The 4-layer qwen3.8-flash-next-mini twin: 8 experts x 256 x 64, 4 layers, no MTP.
+  _Q38_MINI = {
+      "num_experts": 8,
+      "emb_dim": 256,
+      "moe_mlp_dim": 64,
+      "num_decoder_layers": 4,
+      "mtp_num_layers": 0,
+      "weight_dtype": "bfloat16",
+  }
+
+  def _fsdp_only_mesh(self, num_devices: int = 4):
+    return create_mesh(ici={"fsdp": num_devices, "expert": 1, "tensor": 1}, devices=jax.devices()[:num_devices])
+
+  def _sharded_gmm_cfg(self, shape=None, **overrides):
+    cfg = SimpleNamespace(
+        sparse_matmul=True,
+        megablox=False,
+        use_tokamax_gmm=True,
+        use_gmm_v2=True,
+        ici_expert_parallelism=1,
+        dcn_expert_parallelism=1,
+        ici_tensor_parallelism=1,
+        dcn_tensor_parallelism=1,
+        ici_tensor_sequence_parallelism=1,
+        dcn_tensor_sequence_parallelism=1,
+        moe_unsharded_expert_weight_limit_gib=8.0,
+        **(shape if shape is not None else self._Q38_MINI),
+    )
+    for key, value in overrides.items():
+      setattr(cfg, key, value)
+    return cfg
+
+  @parameterized.named_parameters(("gmm_v2", True), ("tokamax", False))
+  def test_real_8l_shape_over_budget_raises(self, use_gmm_v2):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    kind = "gmm_v2" if use_gmm_v2 else "tokamax"
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, use_gmm_v2=use_gmm_v2)
+    mesh = self._fsdp_only_mesh()
+    # Spec-level: the message has to name the resolved kind and the EP/TP values that made it unsatisfiable.
+    pattern = rf"kind '{kind}'.*EP=1.*TP=1"
+    with self.assertRaisesRegex(ValueError, pattern):
+      m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      with self.assertRaisesRegex(ValueError, pattern):
+        m3_moe.moe_from_config(cfg, DefaultSharding())
+      with self.assertRaisesRegex(ValueError, pattern):
+        m3_models.validate_model_moe_config(
+            SimpleNamespace(**{**cfg.__dict__, "model_name": "qwen3.8-flash-next"}), mesh=mesh
+        )
+
+  def test_error_message_reports_mesh_axes_budget_and_consequence(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L)
+    mesh = self._fsdp_only_mesh()
+    with self.assertRaisesRegex(ValueError, r"gmm_v2") as ctx:
+      m3_moe.validate_moe_config(cfg, mesh=mesh)
+    message = str(ctx.exception)
+    self.assertIn("ici_expert_parallelism=1", message)
+    self.assertIn("ici_tensor_parallelism=1", message)
+    self.assertIn("mesh 'expert' axis size 1", message)
+    self.assertIn("mesh 'tensor' x 'tensor_sequence' size 1", message)
+    self.assertIn("all-gather", message)
+    self.assertIn("ici_expert_parallelism > 1", message)
+    self.assertIn("moe_unsharded_expert_weight_limit_gib=8.0", message)
+    # 512 * (2560*2*640 + 640*2560) * 9 layers * (2 weight bytes + 8 optimizer bytes) / 2**30 = 210.94 GiB.
+    self.assertIn("210.94 GiB resident per device", message)
+
+  def test_resident_bytes_match_the_documented_accounting(self):
+    cfg = self._sharded_gmm_cfg(self._Q38_8L)
+    expected = 512 * (2560 * 2 * 640 + 640 * 2560) * 9 * (2 + 8)
+    self.assertEqual(m3_moe._unsharded_expert_weight_bytes(cfg), expected)  # pylint: disable=protected-access
+
+  def test_mini_shape_within_budget_is_not_rejected(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_MINI)
+    mesh = self._fsdp_only_mesh()
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_real_8l_shape_within_a_raised_budget_is_not_rejected(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, moe_unsharded_expert_weight_limit_gib=1024.0)
+    mesh = self._fsdp_only_mesh()
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_none_budget_disables_the_check(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, moe_unsharded_expert_weight_limit_gib=None)
+    mesh = self._fsdp_only_mesh()
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_ep_greater_than_one_is_not_rejected(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, ici_expert_parallelism=2)
+    mesh = create_mesh(ici={"fsdp": 2, "expert": 2, "tensor": 1}, devices=jax.devices()[:4])
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_tp_greater_than_one_is_not_rejected(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, ici_tensor_parallelism=2)
+    mesh = create_mesh(ici={"fsdp": 2, "expert": 1, "tensor": 2}, devices=jax.devices()[:4])
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_dense_and_ragged_dot_kinds_are_unchanged(self):
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    mesh = self._fsdp_only_mesh()
+    dense_cfg = self._sharded_gmm_cfg(self._Q38_8L, sparse_matmul=False)
+    m3_moe.validate_moe_config(dense_cfg, mesh=mesh)
+    ragged_cfg = self._sharded_gmm_cfg(self._Q38_8L, use_tokamax_gmm=False, use_gmm_v2=False)
+    m3_moe.validate_moe_config(ragged_cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(dense_cfg, DefaultSharding()).kind, "dense")
+      self.assertEqual(m3_moe.moe_from_config(ragged_cfg, DefaultSharding()).kind, "ragged_dot")
+
+  def test_sharded_ragged_dot_models_are_exempt(self):
+    """`MODEL_SHARDED_RAGGED_DOT_SUPPORT` models implement their own unsharded-EP/TP fallback."""
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L)
+    mesh = self._fsdp_only_mesh()
+    m3_moe.validate_moe_config(cfg, mesh=mesh, allow_sharded_ragged_dot=True)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding(), allow_sharded_ragged_dot=True).kind, "gmm_v2")
+
+  def test_no_active_mesh_is_not_rejected(self):
+    """Single-process `eval_shape` / no-mesh runs have nothing to shard, so the gate must stay silent."""
+    cfg = self._sharded_gmm_cfg(self._Q38_8L)
+    m3_moe.validate_moe_config(cfg)
+    self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  def test_single_device_mesh_is_not_rejected(self):
+    mesh = create_mesh(devices=jax.devices()[:1])
+    cfg = self._sharded_gmm_cfg(self._Q38_8L)
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
+    with jax.set_mesh(mesh):
+      self.assertEqual(m3_moe.moe_from_config(cfg, DefaultSharding()).kind, "gmm_v2")
+
+  @parameterized.named_parameters(
+      ("expert", "ici_expert_parallelism"),
+      ("tensor", "ici_tensor_parallelism"),
+      ("tensor_sequence", "ici_tensor_sequence_parallelism"),
+  )
+  def test_auto_filled_parallelism_is_not_judged(self, attr):
+    """An auto-filled (-1) axis has no known size at validation time, so the budget check does not judge it."""
+    if jax.device_count() < 2:
+      self.skipTest(f"Requires >= 2 devices; got {jax.device_count()}.")
+    cfg = self._sharded_gmm_cfg(self._Q38_8L, **{attr: -1})
+    mesh = self._fsdp_only_mesh()
+    m3_moe.validate_moe_config(cfg, mesh=mesh)
 
 if __name__ == "__main__":
   absltest.main()

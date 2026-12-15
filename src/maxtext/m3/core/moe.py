@@ -44,6 +44,7 @@ import contextlib
 import dataclasses
 import functools
 import math
+import os
 from typing import Any, Literal
 
 # pylint: disable=too-many-positional-arguments
@@ -65,6 +66,14 @@ UNSET_ROUTED_EXPERT = -1
 _COMBINE_DTYPE = jnp.float32
 _TOKAMAX_M_ALIGN = 256
 _TOKAMAX_KN_ALIGN = 128
+# Leading EP overflow rounds that are unrolled as straight-line conditionals instead of being iterations of the
+# fixed-length fallback `lax.scan`. The scan cannot exit early (`lax.while_loop` has no VJP), so every iteration is
+# executed even when idle, and each one threads the `f32[num_tokens * top_k, d_model]` accumulator through the carry.
+_OVERFLOW_UNROLLED_ROUNDS = 2
+# Opt-in `jax.debug.print` of the per-round EP dispatch load, one line per executed round and device. Read on the host
+# while tracing, so an unset variable leaves the traced program unchanged; it has to be set before the process first
+# traces the MoE, because later traces with the same shapes reuse the first one.
+_MOE_DEBUG_OVERFLOW_ENV = "MAXTEXT_MOE_DEBUG_OVERFLOW"
 
 
 def _relu2(z: jax.Array) -> jax.Array:
@@ -416,7 +425,48 @@ def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) ->
   return contextlib.nullcontext()
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+# Optional tile_m overrides for the TPU gmm_v2 / tgmm_v2 kernels (0 = kernel heuristic). Set once from the config
+# (moe_gmm_tile_m / moe_tgmm_tile_m) before tracing; static per compilation.
+_GMM_TILE_M_OVERRIDE = {"gmm": 0, "tgmm": 0}
+
+
+def set_gmm_tile_m_override(gmm_tile_m: int = 0, tgmm_tile_m: int = 0) -> None:
+  _GMM_TILE_M_OVERRIDE["gmm"] = int(gmm_tile_m)
+  _GMM_TILE_M_OVERRIDE["tgmm"] = int(tgmm_tile_m)
+
+
+def _gmm_tiling(gmm_v2):
+  tm = _GMM_TILE_M_OVERRIDE["gmm"]
+  if tm <= 0:
+    return gmm_v2.calculate_tiling
+
+  def fn(dims, *args, **kwargs):
+    t = gmm_v2.calculate_tiling(dims, *args, **kwargs)
+    return dataclasses.replace(t, tile_m=min(tm, dims.size_m))
+
+  return fn
+
+
+def _tgmm_tiling(tgmm_v2):
+  tm = _GMM_TILE_M_OVERRIDE["tgmm"]
+  if tm <= 0:
+    return tgmm_v2.calculate_tgmm_tiling
+
+  def fn(dims, *args, **kwargs):
+    t = tgmm_v2.calculate_tgmm_tiling(dims, *args, **kwargs)
+    return dataclasses.replace(t, tile_m=min(tm, dims.size_m))
+
+  return fn
+
+
+def _mask_rows(valid_rows: jax.Array | None, x: jax.Array) -> jax.Array:
+  """Zeroes rows past the valid prefix; identity when every row is valid (`valid_rows is None`)."""
+  if valid_rows is None:
+    return x
+  return jnp.where(valid_rows, x, jnp.zeros((), dtype=x.dtype))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
 def _pallas_grouped_matmul(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -425,13 +475,18 @@ def _pallas_grouped_matmul(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None = None,
+    rows_all_valid: bool = False,
 ) -> jax.Array:
-  """Runs grouped matmul `lhs @ rhs[g]` on the TPU `gmm_v2` backend."""
+  """Runs grouped matmul `lhs @ rhs[g]` on the TPU `gmm_v2` backend.
+
+  `rows_all_valid=True` asserts `sum(group_sizes) == lhs.shape[0]` (dropless, unpadded rows) and skips the
+  valid-prefix masks.
+  """
   eff_prec = _matmul_precision(lhs.dtype) if precision is None else precision
   group_sizes_i32 = group_sizes.astype(jnp.int32)
   valid_count = jnp.sum(group_sizes_i32)
-  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
-  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  valid_rows = None if rows_all_valid else (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = _mask_rows(valid_rows, lhs)
 
   if backend_kind == "gmm_v2":
     if not is_tpu:
@@ -442,7 +497,7 @@ def _pallas_grouped_matmul(
           precision=eff_prec,
           preferred_element_type=jnp.float32,
       ).astype(out_dtype)
-      return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+      return _mask_rows(valid_rows, out)
 
     from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
 
@@ -459,12 +514,12 @@ def _pallas_grouped_matmul(
           rhs=rhs_pad,
           group_sizes=group_sizes_i32,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
+          tile_info=_gmm_tiling(gmm_v2),
           preferred_element_type=out_dtype,
           maybe_quantize_lhs=False,
       )
     out = out_pad[:m, :n].astype(out_dtype)
-    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+    return _mask_rows(valid_rows, out)
 
   raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
 
@@ -477,9 +532,10 @@ def _pallas_grouped_matmul_fwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    rows_all_valid: bool,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
   """Forward pass for `_pallas_grouped_matmul` custom VJP."""
-  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision)
+  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision, rows_all_valid)
   return out, (lhs, rhs, group_sizes.astype(jnp.int32))
 
 
@@ -488,6 +544,7 @@ def _pallas_grouped_matmul_bwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    rows_all_valid: bool,
     residuals: tuple[jax.Array, jax.Array, jax.Array],
     grad: jax.Array,
 ) -> tuple[jax.Array, jax.Array, None]:
@@ -497,8 +554,8 @@ def _pallas_grouped_matmul_bwd(
   m, k = lhs.shape
   num_groups, _, n = rhs.shape
   valid_count = jnp.sum(group_sizes)
-  valid_rows = (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
-  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  valid_rows = None if rows_all_valid else (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = _mask_rows(valid_rows, lhs)
 
   if backend_kind == "gmm_v2":
     if not is_tpu:
@@ -514,9 +571,9 @@ def _pallas_grouped_matmul_bwd(
           lhs_safe,
           rhs,
       )
-      grad_safe = jnp.where(valid_rows, grad.astype(out_dtype), jnp.zeros((), dtype=out_dtype))
+      grad_safe = _mask_rows(valid_rows, grad.astype(out_dtype))
       dlhs, drhs = vjp_fn(grad_safe)
-      dlhs = jnp.where(valid_rows, dlhs, jnp.zeros((), dtype=lhs.dtype))
+      dlhs = _mask_rows(valid_rows, dlhs)
       return dlhs, drhs, None
 
     from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
@@ -527,7 +584,7 @@ def _pallas_grouped_matmul_bwd(
     n_pad = _align_up(n, _TOKAMAX_KN_ALIGN)
     lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
     rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
-    grad_safe = jnp.where(valid_rows, grad.astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    grad_safe = _mask_rows(valid_rows, grad.astype(lhs.dtype))
     grad_pad = jnp.pad(grad_safe, ((0, m_pad - m), (0, n_pad - n)))
     kernel_transpose_rhs = jax.dtypes.itemsize_bits(rhs_pad.dtype) >= 8
     dlhs_rhs = rhs_pad if kernel_transpose_rhs else rhs_pad.swapaxes(1, 2)
@@ -537,7 +594,7 @@ def _pallas_grouped_matmul_bwd(
           rhs=dlhs_rhs,
           group_sizes=group_sizes,
           rhs_scale=None,
-          tile_info=gmm_v2.calculate_tiling,
+          tile_info=_gmm_tiling(gmm_v2),
           preferred_element_type=lhs_pad.dtype,
           maybe_quantize_lhs=False,
           transpose_rhs=kernel_transpose_rhs,
@@ -550,9 +607,9 @@ def _pallas_grouped_matmul_bwd(
           rhs_scale=None,
           precision=eff_prec,
           preferred_element_type=rhs_pad.dtype,
-          tile_info=tgmm_v2.calculate_tgmm_tiling,
+          tile_info=_tgmm_tiling(tgmm_v2),
       )
-    dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    dlhs = _mask_rows(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype))
     return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
 
   raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
@@ -570,6 +627,7 @@ def grouped_matmul(
     is_tpu: bool = False,
     preferred_element_type: Any = None,
     precision: jax.lax.Precision | None = None,
+    rows_all_valid: bool = False,
 ) -> jax.Array:
   """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`."""
   if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
@@ -612,7 +670,7 @@ def grouped_matmul(
     out = out_pad[:m, :n].astype(out_dtype)
     return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
-  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec)
+  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec, rows_all_valid)
 
 
 # ==============================================================================
@@ -633,6 +691,13 @@ class MoEExecutor:
   dropless_buffer_factor: float = -1.0
   use_ragged_sort: bool = False
   length: MeshAxes = None
+  # Dropless single-shard (EP == 1, no capacity / buffer truncation) fast path: every routed slot is valid, so the
+  # validity masks are dropped, slots are ordered expert-slot-major (`j * T + t`) so the combine reshape is a
+  # free view, and the dispatch / combine row shuffles get gather-only VJPs (no scatter-add in the backward).
+  lean_dispatch: bool = False
+  # lean_dispatch only: the down-projection grouped matmul writes its rows in the activation dtype (bfloat16)
+  # instead of float32; the weighted combine over the k slots still accumulates in float32.
+  lean_bf16_expert_out: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1050,11 +1115,112 @@ def _require_sharded_gmm_for_ep_or_tp(
     )
 
 
+def _format_parallelism_attrs(config: Any, attrs: tuple[str, ...]) -> str:
+  """Returns `name=value` pairs for `attrs` on `config`, for actionable error messages."""
+  return ", ".join(f"{attr}={getattr(config, attr, 1)}" for attr in attrs)
+
+
+# Bytes an optimizer keeps resident per parameter on top of the master weight (fp32 momentum + fp32 variance).
+# Gradients are transient buffers, so they are deliberately not counted here.
+_OPTIMIZER_STATE_BYTES_PER_PARAM = 8
+
+
+def _unsharded_expert_weight_bytes(config: Any) -> int:
+  """Returns the per-device resident bytes of routed-expert weights when EP=1 and TP=1 leave them unsharded.
+
+  Accounting (resident, not transient):
+    * one MoE layer holds `gate_up_proj` of shape `(E, H, 2, I)` and `down_proj` of shape `(E, I, H)`, i.e.
+      `E * (H * 2 * I + I * H)` elements;
+    * every decoder layer carries a MoE, and so does each MTP block (`Qwen3_8MTPBlock` wraps one
+      `Qwen3_8DecoderLayer`), so the layer count is `num_decoder_layers + mtp_num_layers`;
+    * each element stays resident as the master weight in `weight_dtype` plus the optimizer's fp32 m/v.
+
+  A config that describes no routed experts (`num_experts <= 1`) or no MoE dimensions holds nothing here.
+  """
+  num_experts = int(getattr(config, "num_experts", 1) or 1)
+  emb_dim = int(getattr(config, "emb_dim", 0) or 0)
+  moe_mlp_dim = int(getattr(config, "moe_mlp_dim", 0) or 0)
+  if num_experts <= 1 or emb_dim <= 0 or moe_mlp_dim <= 0:
+    return 0
+  num_layers = int(getattr(config, "num_decoder_layers", 0) or 0) + int(getattr(config, "mtp_num_layers", 0) or 0)
+  elements = num_experts * (emb_dim * 2 * moe_mlp_dim + moe_mlp_dim * emb_dim) * num_layers
+  weight_bytes = jnp.dtype(getattr(config, "weight_dtype", "float32")).itemsize
+  return elements * (weight_bytes + _OPTIMIZER_STATE_BYTES_PER_PARAM)
+
+
+def _require_sharded_experts_for_gmm_backend(
+    config: Any,
+    *,
+    kind: str,
+    mesh: Any = None,
+    sharding: Sharding | None = None,
+) -> None:
+  """Rejects `gmm_v2`/`tokamax` when unsharded routed-expert weights would exceed the per-device budget.
+
+  Why fail-fast: with EP=1 and TP=1 `_sharded_grouped` builds `proj_specs` whose `experts_ax` and `mlp_ax` are both
+  size 1 and whose `expert_embed` axis is `None`, so all four expert-weight axes are unsharded and XLA has to
+  all-gather the FSDP-sharded routed-expert weights back to full size before entering `shard_map`. Upstream documents
+  this as legal-but-costly rather than illegal (m3 `README.md` restricts only `ragged_dot` to `EP=1`/`TP=1`), so the
+  gate is about the cost, not the shape: it refuses the configuration only when the resident bytes exceed
+  `moe_unsharded_expert_weight_limit_gib`. m3 never silently enables EP or swaps kernels to make it fit.
+
+  Empty and single-device meshes are exempt: there is nothing to shard and no collective to pay for, so unit tests and
+  `eval_shape` runs keep resolving.
+  """
+  ep_cfg = _parallelism_product(config, *_EP_PARALLELISM_ATTRS)
+  tp_cfg = _parallelism_product(config, *_TP_PARALLELISM_ATTRS)
+  ep_auto = _has_auto_parallelism(config, *_EP_PARALLELISM_ATTRS)
+  tp_auto = _has_auto_parallelism(config, *_TP_PARALLELISM_ATTRS)
+
+  active_mesh = _active_mesh_or_none(mesh)
+  if active_mesh is None:
+    return
+  shape = getattr(active_mesh, "shape", {}) or {}
+  device_count = math.prod(int(size or 1) for size in shape.values()) if shape else 1
+  if device_count <= 1:
+    return
+
+  mesh_ep = int(shape.get("expert", 1) or 1)
+  mesh_tp = int(shape.get("tensor", 1) or 1) * int(shape.get("tensor_sequence", 1) or 1)
+  if sharding is not None:
+    wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+    mesh_ep = max(mesh_ep, kernels.mesh_axis_size(active_mesh, wi_spec[0]))
+    mesh_tp = max(mesh_tp, kernels.mesh_axis_size(active_mesh, wi_spec[2]))
+
+  if ep_cfg > 1 or tp_cfg > 1 or mesh_ep > 1 or mesh_tp > 1:
+    return
+  if ep_auto or tp_auto:
+    # An auto-filled (-1) axis has no known size while the configuration is validated, so the budget is not judged.
+    return
+
+  limit_gib = config.moe_unsharded_expert_weight_limit_gib
+  if limit_gib is None:
+    return
+  resident_bytes = _unsharded_expert_weight_bytes(config)
+  if resident_bytes <= float(limit_gib) * 1024**3:
+    return
+
+  ep_desc = _format_parallelism_attrs(config, _EP_PARALLELISM_ATTRS)
+  tp_desc = _format_parallelism_attrs(config, _TP_PARALLELISM_ATTRS)
+  raise ValueError(
+      f"MoE executor kind '{kind}' leaves the routed-expert weights unsharded, because expert parallelism (EP) and "
+      f"tensor parallelism (TP) are both 1: EP={ep_cfg} ({ep_desc}) with mesh 'expert' axis size {mesh_ep} and TP="
+      f"{tp_cfg} ({tp_desc}) with mesh 'tensor' x 'tensor_sequence' size {mesh_tp} across {device_count} devices. The "
+      "executor's shard_map PartitionSpecs then leave all four expert-weight axes unsharded, so the FSDP-sharded "
+      "routed-expert weights are all-gathered back to full size and every device must hold the whole expert stack: "
+      f"{resident_bytes / 1024**3:.2f} GiB resident per device > moe_unsharded_expert_weight_limit_gib="
+      f"{float(limit_gib)}. That OOMs at compile time instead of failing here. Fix: set ici_expert_parallelism > 1 (or "
+      "ici_tensor_parallelism > 1) so the 'expert' (or 'tensor') mesh axis is greater than 1, or raise "
+      "moe_unsharded_expert_weight_limit_gib if this device budget is intentional."
+  )
+
+
 def _validate_executor_backend_config(
     config: Any,
     *,
     mesh: Any = None,
     allow_sharded_ragged_dot: bool = False,
+    sharding: Sharding | None = None,
 ) -> ExecutorKind:
   """Validates resolved MoE backend flags against `use_ragged_sort` and EP/TP."""
   use_ragged_sort = bool(getattr(config, "use_ragged_sort", False))
@@ -1063,6 +1229,10 @@ def _validate_executor_backend_config(
     raise ValueError("use_ragged_sort=True requires sparse_matmul=True with a sharded GMM backend (gmm_v2 or tokamax).")
   if kind == "ragged_dot" and not allow_sharded_ragged_dot:
     _require_sharded_gmm_for_ep_or_tp(config, mesh=mesh)
+  # `MODEL_SHARDED_RAGGED_DOT_SUPPORT` models (granitemoe) implement their own unsharded-EP/TP fallback to gspmd
+  # `ragged_dot`, so the gate must not second-guess them.
+  if kind in SHARDED_EXECUTOR_KINDS and not allow_sharded_ragged_dot:
+    _require_sharded_experts_for_gmm_backend(config, kind=kind, mesh=mesh, sharding=sharding)
   return kind
 
 
@@ -1101,6 +1271,7 @@ def validate_moe_config(
     require_moe: bool = False,
     mesh: Any = None,
     allow_sharded_ragged_dot: bool = False,
+    sharding: Sharding | None = None,
 ) -> None:
   """Validates m3 MoE configuration fields, failing closed on unsupported modes."""
   num_experts = int(getattr(config, "num_experts", 1) or 1)
@@ -1148,7 +1319,9 @@ def validate_moe_config(
       )
     return
 
-  _validate_executor_backend_config(config, mesh=mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
+  _validate_executor_backend_config(
+      config, mesh=mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot, sharding=sharding
+  )
 
 
 def moe_from_config(
@@ -1159,8 +1332,14 @@ def moe_from_config(
 ) -> MoEExecutor:
   """Resolves a static `MoEExecutor` from `config` and `sharding`."""
   active_mesh = _active_mesh_or_none()
-  validate_moe_config(config, require_moe=True, mesh=active_mesh, allow_sharded_ragged_dot=allow_sharded_ragged_dot)
   sharding = sharding or sharding_from_config(config)
+  validate_moe_config(
+      config,
+      require_moe=True,
+      mesh=active_mesh,
+      allow_sharded_ragged_dot=allow_sharded_ragged_dot,
+      sharding=sharding,
+  )
 
   capacity_factor = float(getattr(config, "capacity_factor", -1.0))
   ragged_buffer_factor = float(getattr(config, "ragged_buffer_factor", -1.0))
@@ -1581,6 +1760,57 @@ def _dense_ungated(
   weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None]).astype(down_proj.dtype)
   return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+# `inv_perm` is a nondiff input used only as the fwd residual for the gather-only VJP.
+def _lean_dispatch_rows(  # pylint: disable=unused-argument
+    x: jax.Array, perm: jax.Array, inv_perm: jax.Array, num_tokens: int
+) -> jax.Array:
+  """`x[perm % T]` for expert-slot-major slots `s = j * T + t`; backward is gather + sum over the k slots."""
+  return x[perm % num_tokens]
+
+
+def _lean_dispatch_rows_fwd(x, perm, inv_perm, num_tokens):
+  return x[perm % num_tokens], inv_perm
+
+
+def _lean_dispatch_rows_bwd(num_tokens, inv_perm, g):
+  top_k = g.shape[0] // num_tokens
+  g_slots = jnp.reshape(g[inv_perm].astype(jnp.float32), (top_k, num_tokens, g.shape[-1]))
+  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None
+
+
+_lean_dispatch_rows.defvjp(_lean_dispatch_rows_fwd, _lean_dispatch_rows_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(4,))
+# `perm` is a nondiff input used only by the bwd residual; the fwd body reads `inv_perm`.
+def _lean_combine_rows(  # pylint: disable=unused-argument
+    y: jax.Array, w_slots: jax.Array, perm: jax.Array, inv_perm: jax.Array, num_tokens: int
+) -> jax.Array:
+  """`sum_j w[j, t] * y[inv_perm[j * T + t]]` in float32; backward gathers by token instead of scattering."""
+  top_k = y.shape[0] // num_tokens
+  y_slots = jnp.reshape(y[inv_perm].astype(_COMBINE_DTYPE), (top_k, num_tokens, y.shape[-1]))
+  w = jnp.reshape(w_slots.astype(_COMBINE_DTYPE), (top_k, num_tokens, 1))
+  return jnp.sum(y_slots * w, axis=0)
+
+
+def _lean_combine_rows_fwd(y, w_slots, perm, inv_perm, num_tokens):
+  return _lean_combine_rows(y, w_slots, perm, inv_perm, num_tokens), (y, w_slots, perm, inv_perm)
+
+
+def _lean_combine_rows_bwd(num_tokens, res, g):
+  y, w_slots, perm, inv_perm = res
+  top_k = y.shape[0] // num_tokens
+  g32 = g.astype(_COMBINE_DTYPE)
+  # dy[s] = w[perm[s]] * g[perm[s] % T]   (rows of y are in expert-sorted order)
+  dy = (g32[perm % num_tokens] * w_slots.astype(_COMBINE_DTYPE)[perm][:, None]).astype(y.dtype)
+  # dw[j, t] = <g[t], y[inv_perm[j * T + t]]>
+  y_slots = jnp.reshape(y[inv_perm].astype(_COMBINE_DTYPE), (top_k, num_tokens, y.shape[-1]))
+  dw = jnp.sum(y_slots * g32[None], axis=-1).reshape(-1).astype(w_slots.dtype)
+  return dy, dw, None, None
+
+
+_lean_combine_rows.defvjp(_lean_combine_rows_fwd, _lean_combine_rows_bwd)
 
 def _run_local_expert_mlp(
     sorted_x: jax.Array,
@@ -2025,6 +2255,38 @@ def _sharded_grouped(
           prior_expert_counts=prior_exp,
       )
 
+    if (
+        ep_size == 1
+        and executor.lean_dispatch
+        and executor.capacity_factor <= 0.0
+        and executor.ragged_buffer_factor <= 0.0
+    ):
+      # Expert-slot-major slot order s = j * T + t; top-k indices are always in [0, num_experts) so every slot is
+      # routed (dropless) and no validity masks are needed.
+      flat_idx_km = jnp.reshape(jnp.transpose(jnp.reshape(indices_sh, (num_tokens, top_k))), (num_slots,)).astype(
+          jnp.int32
+      )
+      flat_w_km = jnp.reshape(jnp.transpose(jnp.reshape(weights_sh, (num_tokens, top_k))), (num_slots,))
+      perm = jnp.argsort(flat_idx_km, stable=True).astype(jnp.int32)
+      inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
+      group_sizes = jnp.bincount(flat_idx_km, length=num_experts).astype(jnp.int32)
+      sorted_x = _lean_dispatch_rows(flat_x, perm, inv_perm, num_tokens)
+      lean_mm = functools.partial(matmul_fn, rows_all_valid=True)
+      expert_out = _run_local_expert_mlp(
+          sorted_x,
+          local_projs,
+          group_sizes,
+          fused=fused,
+          matmul_fn=lean_mm,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=sorted_x.dtype if executor.lean_bf16_expert_out else _COMBINE_DTYPE,
+      )
+      combined = _lean_combine_rows(expert_out, flat_w_km, perm, inv_perm, num_tokens)
+      if tp_axes:
+        combined = jax.lax.psum(combined, tp_axes)
+      return jnp.reshape(combined, (b_loc, seq_len, d_dim))
+
     if ep_size == 1:
       if executor.ragged_buffer_factor > 0.0:
         buf_cap = max(1, int(math.ceil(num_slots * executor.ragged_buffer_factor)))
@@ -2065,6 +2327,7 @@ def _sharded_grouped(
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
     ep_axis = ep_axes[0]
     ep_id = jax.lax.axis_index(ep_axis)
+    debug_overflow = bool(os.environ.get(_MOE_DEBUG_OVERFLOW_ENV))
 
     def _ep_dispatch_round(
         flat_x_in: jax.Array,
@@ -2099,6 +2362,19 @@ def _sharded_grouped(
         round_valid = keep_pre[jnp.argsort(pre_order)]
         leftover_valid = r_valid & ~round_valid
         any_overflow = jnp.any(cum_end[:, -1] > buf_len)
+        if debug_overflow:
+          # Runs once per executed round on each device (again when a checkpointed round is recomputed in backward).
+          jax.debug.print(
+              "[moe-overflow] ep_size={} buf_len={} incoming_max={} incoming_mean={} slots_in={} leftover={} overflow={}",
+              ep_size,
+              buf_len,
+              jnp.max(cum_end[:, -1]),
+              jnp.mean(cum_end[:, -1]),
+              jnp.sum(r_valid),
+              jnp.sum(leftover_valid),
+              any_overflow,
+              ordered=False,
+          )
       else:
         round_exp_counts = all_exp_counts
         round_valid = r_valid
@@ -2179,6 +2455,15 @@ def _sharded_grouped(
     )
 
     # Bounded receive buffer + conditional overflow round(s) with zero dropped tokens.
+    #
+    # Only the rounds that are actually needed should cost anything. The fallback is a fixed-length `lax.scan` because
+    # `lax.while_loop` cannot be differentiated, and the receive buffer is only a small multiple of the mean load. On a
+    # profiled run (ep_size=64, buffer factor 2.0 => 31 rounds) a single overloaded destination ran all 31 iterations,
+    # 62 per step with the backward recomputation, each one threading a 1.68 GB `f32[163840, 2560]` accumulator
+    # through the carry even when the round had nothing to dispatch. Rounds are therefore peeled off the front of the
+    # scan: entering the overflow branch means the first dispatch overflowed, so the second round is unconditional,
+    # the following `_OVERFLOW_UNROLLED_ROUNDS - 1` rounds are single conditionals, and only the remainder can reach
+    # the scan. The sequence of dispatches is identical to the old scan, iteration for iteration.
     if eff_dbf > 0.0 and recv_buf_len < ep_size * num_slots:
       max_overflow_rounds = max(1, int(math.ceil((ep_size * num_slots) / recv_buf_len)) - 1)
 
@@ -2202,6 +2487,13 @@ def _sharded_grouped(
               flat_x_in, s_idx, cur_valid, recv_buf_len, round_projs, clamp_to_buf=True
           )
           return cur_acc + extra_slots, next_valid, next_ov
+
+        def _keep_state(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+          return op
+
+        @functools.partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+        def _do_round_ckpt(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+          return _do_round(op, projs_tup)
 
         def _skip_round(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
           cur_acc, cur_valid = op
@@ -2230,7 +2522,7 @@ def _sharded_grouped(
               (c_acc, c_valid),
           )
 
-        def _run_multi_overflow(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+        def _run_multi_overflow(op: tuple[jax.Array, jax.Array], length: int) -> tuple[jax.Array, jax.Array]:
           init_acc, init_valid = op
 
           def _ov_scan_body(state, _):
@@ -2238,15 +2530,33 @@ def _sharded_grouped(
             next_state = _ov_step(c_acc, c_valid, c_ov, *projs_tup)
             return next_state, None
 
+          # The scan's first iteration sees `c_ov=True`, so it dispatches a round; later ones only while overflowing.
           final_state, _ = jax.lax.scan(
               _ov_scan_body,
               (init_acc, init_valid, jnp.bool_(True)),
               None,
-              length=max_overflow_rounds,
+              length=length,
           )
-          return final_state
+          acc, valid, _ = final_state
+          return acc, valid
 
-        out_acc, _, _ = jax.lax.cond(ov_init, _run_multi_overflow, _skip_round, (acc_slots, r_valid_init))
+        unrolled_rounds = min(_OVERFLOW_UNROLLED_ROUNDS, max_overflow_rounds)
+
+        def _run_overflow(op: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
+          acc, valid, ov = _do_round_ckpt(op)
+          for _ in range(unrolled_rounds - 1):
+            acc, valid, ov = _ov_step(acc, valid, ov, *projs_tup)
+          if max_overflow_rounds > unrolled_rounds:
+            # Still overflowing after the unrolled rounds: fall back to the fixed-length scan for the remainder.
+            acc, valid = jax.lax.cond(
+                ov,
+                functools.partial(_run_multi_overflow, length=max_overflow_rounds - unrolled_rounds),
+                _keep_state,
+                (acc, valid),
+            )
+          return acc, valid
+
+        out_acc, _ = jax.lax.cond(ov_init, _run_overflow, _keep_state, (acc_slots, r_valid_init))
         return out_acc
 
       safe_slots = _maybe_run_overflow_rounds(safe_slots, flat_x, safe_idx, rem_valid, any_overflow, *local_projs)

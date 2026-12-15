@@ -31,10 +31,11 @@ TOKAMAX_GDN_UNPACKED_CHUNK_SIZES = (16, 32, 64, 128, 256, 512)
 TOKAMAX_GDN_PACKED_OR_SEQ_CP_CHUNK_SIZES = (16, 32, 64, 128)
 TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME = "gdn_chunk_states"
 TOKAMAX_GDN_CP_RESIDUAL_CHECKPOINT_NAME = "gdn_cp_s_in"
+_VENDORED = "maxtext.kernels.attention.third_party_gdn.tokamax._src"
 
 
 def _tokamax_gdn_op() -> Callable[..., tuple[Array, Array | None]]:
-  """Returns `tokamax.ops.gated_delta_net`, or raises a clear `ImportError`."""
+  """Returns `tokamax.ops.gated_delta_net` of the installed tokamax, or raises a clear `ImportError`."""
   try:
     from tokamax import ops as tokamax_ops  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
@@ -43,9 +44,61 @@ def _tokamax_gdn_op() -> Callable[..., tuple[Array, Array | None]]:
     raise ImportError("use_tokamax_gdn=True requires a tokamax build providing `tokamax.ops.gated_delta_net`.") from e
 
 
-def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[..., tuple[Array, Array | None]]:
-  """Returns a configured `tokamax.ops.tpu.GatedDeltaNet` op, or raises a clear `ImportError`."""
+def _vendored_gdn_op() -> Callable[..., tuple[Array, Array | None]]:
+  """Returns the vendored Tokamax `gated_delta_net` (`third_party_gdn`, tokamax 0.0.19.dev20261210)."""
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import api as gdn_api  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+  return gdn_api.gated_delta_net
+
+
+def enable_cross_compile() -> None:
+  """Skips the vendored kernels' "running on a TPU" device check and keeps Mosaic lowering on a CPU host.
+
+  Set globally (not as a context) because the custom-VJP backward is traced outside the forward call.
+  """
+  from absl import flags as absl_flags  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src import config as gdn_config  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+  if not gdn_config.cross_compile.value:
+    absl_flags.FLAGS.vgdn_tokamax_cross_compile = True
+
+
+def _enable_or_reject_cross_compile(vendored: bool) -> None:
+  if vendored:
+    enable_cross_compile()
+  else:
+    raise NotImplementedError(
+        "use_tokamax_gdn=True does not yet support offline CPU->TPU cross-compilation; "
+        "run on TPU or set use_tokamax_gdn=False."
+    )
+
+
+def set_chain_precision(precision: str) -> None:
+  """Sets the vendored kernels' serial state-chain matmul precision (`highest`, `high`, `default`), process-wide.
+
+  Read when the kernels are traced (forward and custom-VJP backward), so it is a global flag, not a context.
+  """
+  from absl import flags as absl_flags  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+  from maxtext.kernels.attention.third_party_gdn.tokamax._src import config as gdn_config  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+  del gdn_config  # Imported to define the flag.
+  if absl_flags.FLAGS["vgdn_tokamax_kda_chain_precision"].value != precision:
+    absl_flags.FLAGS.vgdn_tokamax_kda_chain_precision = precision
+
+
+def _tokamax_tpu_gdn_op(
+    *, chunk_size: int, two_pass_bf16: bool, mini_batch: int | None = None, vendored: bool = False
+) -> Callable[..., tuple[Array, Array | None]]:
+  """Returns a configured `GatedDeltaNet` op (installed tokamax, or the vendored one with `vendored=True`).
+
+  Only the vendored build takes `mini_batch`; the installed one keeps its original configuration.
+  """
   try:
+    if vendored:
+      from maxtext.kernels.attention.third_party_gdn.tokamax._src.ops.kda import pallas_mosaic_tpu as gdn_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
+
+      cfg = gdn_tpu.Config(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16, mini_batch=mini_batch)
+      return gdn_tpu.PallasMosaicTpuGatedDeltaNet(config=cfg)
     from tokamax.ops import tpu as tokamax_tpu  # pylint: disable=import-outside-toplevel,g-import-not-at-top
 
     cfg = tokamax_tpu.GatedDeltaNetConfig(chunk_size=chunk_size, two_pass_bf16=two_pass_bf16)
@@ -57,9 +110,10 @@ def _tokamax_tpu_gdn_op(*, chunk_size: int, two_pass_bf16: bool) -> Callable[...
     ) from e
 
 
-def _tokamax_cp_metadata_cls() -> type[Any]:
-  """Returns Tokamax KDA `ContextParallelMetadata`, or raises a clear `ImportError`."""
-  for module_path in ("tokamax._src.ops.kda", "tokamax._src.ops.kda.cp_utils"):
+def _tokamax_cp_metadata_cls(vendored: bool = False) -> type[Any]:
+  """Returns Tokamax KDA `ContextParallelMetadata` (installed tokamax, or the vendored one), or raises `ImportError`."""
+  package = _VENDORED if vendored else "tokamax._src"
+  for module_path in (f"{package}.ops.kda", f"{package}.ops.kda.cp_utils"):
     try:
       mod = importlib.import_module(module_path)
       return mod.ContextParallelMetadata
@@ -74,17 +128,19 @@ def _tokamax_cp_metadata_cls() -> type[Any]:
 def _resolve_implementation(
     query: Array,
     implementation: str | Sequence[str] | None,
+    vendored: bool = False,
 ) -> Any:
-  """Resolves the Tokamax GDN implementation strictly without TPU->XLA fallback."""
+  """Resolves the Tokamax GDN implementation strictly without TPU->XLA fallback.
+
+  CPU->TPU AOT (Mosaic lowering on a CPU host) is only enabled for the vendored kernels
+  (`vendored=True`, m3 `gdn_kernel='tokamax_gdn'`); the installed-tokamax path keeps raising.
+  """
   if implementation is not None:
     return implementation
   host_backend = jax.default_backend()
   if pltpu.is_tpu_device():
     if host_backend != "tpu":
-      raise NotImplementedError(
-          "use_tokamax_gdn=True does not yet support offline CPU->TPU cross-compilation; "
-          "run on TPU or set use_tokamax_gdn=False."
-      )
+      _enable_or_reject_cross_compile(vendored)
     return "mosaic"
   backend = host_backend
   if not isinstance(query, jax.core.Tracer) and hasattr(query, "devices"):
@@ -102,10 +158,7 @@ def _resolve_implementation(
       backend = abstract_device.platform
   if backend == "tpu":
     if host_backend != "tpu":
-      raise NotImplementedError(
-          "use_tokamax_gdn=True does not yet support offline CPU->TPU cross-compilation; "
-          "run on TPU or set use_tokamax_gdn=False."
-      )
+      _enable_or_reject_cross_compile(vendored)
     return "mosaic"
   if backend == "cpu":
     return "xla"
@@ -163,6 +216,8 @@ def tokamax_chunk_gated_delta_rule(
     residual_checkpoint_name: str | None = TOKAMAX_GDN_RESIDUAL_CHECKPOINT_NAME,
     cp_residual_checkpoint_name: str | None = TOKAMAX_GDN_CP_RESIDUAL_CHECKPOINT_NAME,
     implementation: str | Sequence[str] | None = None,
+    mini_batch: int | None = None,
+    vendored: bool = False,
 ) -> tuple[Array, Array | None]:
   """Evaluates chunked Gated Delta Net via `tokamax.ops.gated_delta_net` in `[B, T, H, D]` layout.
 
@@ -190,6 +245,9 @@ def tokamax_chunk_gated_delta_rule(
     residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for chunk state residuals.
     cp_residual_checkpoint_name: `jax.ad_checkpoint.checkpoint_name` tag for sequence-CP incoming state.
     implementation: Optional explicit Tokamax backend override (`"mosaic"` or `"xla"`).
+    mini_batch: Optional value heads per Mosaic grid step (multiple of the GQA group, divides `H_V`).
+    vendored: Runs the vendored Tokamax kernels of `kernels/attention/third_party_gdn` instead of the installed
+      tokamax (m3 `gdn_kernel='tokamax_gdn'`); they also allow CPU->TPU AOT and `mini_batch`.
 
   Returns:
     `(output, final_state)` with `output` matching `query.dtype` and `final_state` in `compute_dtype` (or `None`).
@@ -223,14 +281,14 @@ def tokamax_chunk_gated_delta_rule(
         f"tokamax_chunk_gated_delta_rule requires segment_ids shape {query.shape[:2]}, got {segment_ids.shape}."
     )
 
-  gated_delta_net = _tokamax_gdn_op()
+  gated_delta_net = _vendored_gdn_op() if vendored else _tokamax_gdn_op()
   initial_dtype = query.dtype
   query_c = query.astype(compute_dtype)
   key_c = key.astype(compute_dtype)
   value_c = value.astype(compute_dtype)
   g_f32 = g.astype(jnp.float32)
   segment_ids_i32 = segment_ids.astype(jnp.int32) if segment_ids is not None else None
-  resolved_impl = _resolve_implementation(query_c, implementation)
+  resolved_impl = _resolve_implementation(query_c, implementation, vendored)
 
   if cp_enabled and resolved_impl == "mosaic" and (query.shape[-1] % 128 != 0 or value.shape[-1] % 128 != 0):
     raise NotImplementedError(
@@ -241,7 +299,7 @@ def tokamax_chunk_gated_delta_rule(
   cp_metadata = None
   if cp_enabled:
     assert mesh is not None
-    cp_meta_cls = _tokamax_cp_metadata_cls()
+    cp_meta_cls = _tokamax_cp_metadata_cls(vendored)
     cp_metadata = cp_meta_cls(
         mesh=mesh,
         axis_name=active_cp_axes[0],
@@ -265,8 +323,10 @@ def tokamax_chunk_gated_delta_rule(
       "residual_checkpoint_name": residual_checkpoint_name,
   }
 
-  if two_pass_bf16 and resolved_impl == "mosaic":
-    mosaic_op = _tokamax_tpu_gdn_op(chunk_size=chunk_size, two_pass_bf16=True)
+  if (two_pass_bf16 or mini_batch is not None) and resolved_impl == "mosaic":
+    mosaic_op = _tokamax_tpu_gdn_op(
+        chunk_size=chunk_size, two_pass_bf16=two_pass_bf16, mini_batch=mini_batch, vendored=vendored
+    )
     out, final_state = mosaic_op(**call_kwargs)
   else:
     out, final_state = gated_delta_net(**call_kwargs, implementation=resolved_impl)

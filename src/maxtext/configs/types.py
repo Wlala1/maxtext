@@ -1643,6 +1643,16 @@ class MoEGeneral(BaseModel):
   )
   num_experts: PositiveInt = Field(1, description="The total number of experts in each MoE layer.")
   num_experts_per_tok: PositiveInt = Field(1, description="The number of experts to route each token to.")
+  moe_unsharded_expert_weight_limit_gib: None | float = Field(
+      8.0,
+      description=(
+          "Per-device budget, in GiB, for routed-expert weights that stay unsharded because neither expert nor "
+          "tensor parallelism is enabled on a multi-device mesh. In that case the `gmm_v2`/`tokamax` executor "
+          "all-gathers the FSDP-sharded expert weights back to full size on every device, so exceeding this budget "
+          "is refused at configuration time instead of OOMing at compile time. Set to None to disable the check "
+          "entirely (the configuration is then accepted without any budget judgement)."
+      ),
+  )
   capacity_factor: float = Field(-1.0, description="Expert capacity factor. If < 0, no token dropping.")
   ragged_buffer_factor: float = Field(
       -1.0,
@@ -3083,6 +3093,16 @@ class Qwen3Next(BaseModel):
 class Qwen3_8FlashNext(BaseModel):
   """Configuration specific to Qwen3.8-Flash-Next models."""
 
+  @model_validator(mode="after")
+  def _validate_qsa_indexer_local_idx(self) -> "Qwen3_8FlashNext":
+    """Rejects the prefix index rewrite unless the caller asserts a padding-free packed layout."""
+    if self.qsa_indexer_local_idx == "prefix" and not self.qsa_indexer_prefix_no_inner_padding:
+      raise ValueError(
+          "qsa_indexer_local_idx='prefix' needs qsa_indexer_prefix_no_inner_padding=true: a padding run"
+          " inside a document drops a block start and makes the prefix count disagree with the consumer."
+      )
+    return self
+
   hc_count: int = Field(4, description="Number of streams in hyper-connections.")
   hc_lowrank: int = Field(320, description="Bottleneck dimension in hyper-connections.")
   index_n_heads: int = Field(4, description="Number of query heads in QSA Indexer.")
@@ -3101,11 +3121,100 @@ class Qwen3_8FlashNext(BaseModel):
           " correlated keys with weak decay); 'solve' uses jax.scipy.linalg.solve_triangular as the reference path."
       ),
   )
+  gdn_matmul_precision: Literal["highest", "high", "default"] = Field(
+      "highest",
+      description=(
+          "Qwen3.8 GDN chunk-kernel matmul precision for its float32 operands: 'highest' (full float32), 'high'"
+          " (three bfloat16 passes) or 'default' (one bfloat16 pass). The chunk-matrix inverse stays 'highest'."
+      ),
+  )
+  hc_fused: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 hyper-connection (4-stream gated residual): compute the grouped RMSNorm, the stream mix and the"
+          " injection gate in a custom-VJP formulation that keeps the [tokens, hc_count * emb_dim] tensors 2-D and in"
+          " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
+      ),
+  )
+  hc_kernel: Literal["jax", "pallas"] = Field(
+      "jax",
+      description=(
+          "Qwen3.8 hyper-connection pre-block mix (grouped RMSNorm, low-rank stream gate, stream mean, injection"
+          " gate): 'jax' (default) uses the XLA path selected by hc_fused; 'pallas' runs forward and backward as"
+          " Pallas TPU kernels that read/write the [tokens, hc_count * emb_dim] residual in the compute dtype only"
+          " and accumulate the parameter gradients per device in-kernel. Numerics/performance only; no parameter"
+          " or checkpoint change."
+      ),
+  )
+  gdn_conv_boundary_elementwise: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 GDN segmented causal conv: compute the document-boundary taps as a float32 sum of per-tap products"
+          " instead of the stacked bskc,kc->bsc einsum. Same products; the weight gradient becomes one reduction per"
+          " tap instead of a convolution whose output layout XLA may pick lane-sparse. Numerics/performance only."
+      ),
+  )
+  gdn_two_phase: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 GDN, gdn_kernel='jax': keep only the state update inside the chunk scan (custom VJP); the"
+          " intra-chunk q k^T, the outputs and the backward except a two-matmul reverse state recurrence are"
+          " batched over all chunks. Same math, different association of the float32 products."
+      ),
+  )
+  gdn_kernel: Literal["jax", "tokamax_gdn"] = Field(
+      "jax",
+      description=(
+          "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks) or"
+          " 'tokamax_gdn' (vendored Tokamax gated_delta_net Mosaic forward+backward: native GQA, packed segment ids"
+          " with inner padding, see kernels/attention/third_party_gdn; bfloat16 inputs unless"
+          " gdn_matmul_precision='highest')."
+          " Non-'jax' kernels cover training/prefill without initial or final recurrent state and fall back to"
+          " 'jax' otherwise."
+      ),
+  )
+  gdn_tokamax_two_pass_bf16: bool = Field(
+      False,
+      description="gdn_kernel='tokamax_gdn': Newton-Schulz refined bfloat16 triangular inverse with float32 residuals.",
+  )
+  gdn_tokamax_chunk_size: int = Field(
+      0, ge=0, description="gdn_kernel='tokamax_gdn': kernel chunk length (packed: 16/32/64/128); 0 = gdn_chunk_size."
+  )
+  gdn_tokamax_chain_precision: Literal["highest", "high", "default"] = Field(
+      "highest",
+      description="gdn_kernel='tokamax_gdn': Mosaic matmul precision of the serial state chain (w @ h, k^T @ v_new).",
+  )
+  gdn_tokamax_mini_batch: int = Field(
+      0, ge=0, description="gdn_kernel='tokamax_gdn': value heads per kernel grid step; 0 = kernel heuristic."
+  )
+  gdn_conv_impl: Literal["gather", "shift"] = Field(
+      "gather",
+      description=(
+          "Qwen3.8 GDN packed causal conv1d: 'gather' (full conv plus stacked boundary taps) or 'shift' (kernel_size"
+          " masked shifted multiply-adds in one fusion; same float32 math)."
+      ),
+  )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",
       description=(
           "Qwen3.8 QSA indexer mask construction: 'gather' uses per-token take_along_axis, 'reshape' uses"
           " broadcast/reshape expansion plus a gather-free one-hot contraction when segment ids are present."
+      ),
+  )
+  qsa_indexer_local_idx: Literal["gather", "prefix"] = Field(
+      "gather",
+      description=(
+          "Qwen3.8 QSA indexer document-local block indices: 'gather' (default) evaluates"
+          " (group_starts[top_indices] - doc_start) // c; 'prefix' replaces that [B, S, topk] gather with a"
+          " prefix-sum lookup. 'prefix' is only correct when documents have no inner padding blocks, so it"
+          " requires qsa_indexer_prefix_no_inner_padding=true."
+      ),
+  )
+  qsa_indexer_prefix_no_inner_padding: bool = Field(
+      False,
+      description=(
+          "Operator assertion required by qsa_indexer_local_idx='prefix': the packed data has no padding runs"
+          " inside a document. Without it the prefix formula disagrees with the block-sparse consumer."
       ),
   )
   qsa_attention_kernel: Literal["dense", "flash"] = Field(
@@ -3132,6 +3241,54 @@ class Qwen3_8FlashNext(BaseModel):
   )
   split_ngram_parts: int = Field(128, description="Number of embedding shards for PLE.")
   ple_seed: int = Field(1234, description="Hash seed for PLE n-gram hashing.")
+  moe_fsdp_on_experts: bool = Field(
+      False,
+      description=(
+          "Qwen3.8: FSDP-shard routed-expert weights along the expert axis ('embed' logical axis) instead of the"
+          " hidden axis ('expert_embed'), so the all-gathered weights come out in the layout the grouped matmul"
+          " consumes. Placement only; needs a mesh with fsdp x fsdp_transpose x context x expert axes."
+      ),
+  )
+  moe_gmm_tile_m: int = Field(0, description="m3 MoE TPU gmm_v2 tile_m override (0 = kernel heuristic).")
+  moe_lean_bf16_expert_out: bool = Field(
+      False,
+      description=(
+          "With moe_lean_dispatch: the down-projection grouped matmul outputs bfloat16 rows instead of float32"
+          " (the weighted combine still accumulates in float32). Halves the [T*k, D] expert-output buffers."
+      ),
+  )
+  moe_lean_dispatch: bool = Field(
+      False,
+      description=(
+          "m3 MoE, single expert shard (EP 1), no capacity or buffer truncation: drop the validity masks, order"
+          " routed slots expert-slot-major so the combine is a free reshape, and use gather-only VJPs for the"
+          " dispatch / combine row shuffles (no scatter-add in the backward)."
+      ),
+  )
+  moe_tgmm_tile_m: int = Field(0, description="m3 MoE TPU tgmm_v2 tile_m override (0 = kernel heuristic).")
+  moe_gate_up_3d: bool = Field(
+      False,
+      description=(
+          "Qwen3.8: store routed-expert gate_up_proj as (E, H, 2I) instead of (E, H, 2, I), the layout the grouped"
+          " matmul consumes (no relayout of the gathered weights or of their gradient). Requires tensor parallelism 1"
+          " and cannot be combined with checkpoint conversion, which still expects the 4D layout."
+      ),
+  )
+  ple_routed_lookup: bool = Field(
+      False,
+      description=(
+          "Frozen PLE table on a multi-device mesh: look rows up with an all-to-all to the shard that owns them"
+          " instead of letting the partitioner gather for the whole global batch and reduce-scatter the result."
+      ),
+  )
+  ple_table_gather_layout: bool = Field(
+      False,
+      description=(
+          "Qwen3.8: pin the frozen PLE table's landed layout to the gather layout (major-to-minor (1, 0) with"
+          " TPU tiling ((8, 128), (2, 1))) so the compiler does not insert the full-table layout copy. Placement"
+          " only: no arithmetic or index changes. Requires a 2-D table and a TPU backend to honor the tiling."
+      ),
+  )
   ple_eos_token_id: int = Field(248044, description="EOS token ID used for PLE n-gram boundary resets (HF eos_token_id).")
 
 
@@ -5390,6 +5547,15 @@ class Metrics(BaseModel):
   """General configuration for metrics and monitoring."""
 
   metrics_file: None | PathStr = Field(None, description="Local file to store scalar metrics for testing.")
+  mfu_peak_tflops_per_device: None | float = Field(
+      None,
+      description=(
+          "Dense BF16 peak TFLOPs per JAX device, the denominator of `perf/mfu`. When it is a positive finite"
+          " number, `perf/mfu = perf/per_device_tflops_per_sec / mfu_peak_tflops_per_device`. None"
+          " (default) means the peak convention is undecided and `perf/mfu` is not reported. Example:"
+          " TPU7x has 2307 BF16 TFLOPs and 2 TensorCores per chip, i.e. 1153.5 per JAX device."
+      ),
+  )
   gcs_metrics: bool = Field(False, description="If True, save metrics to GCS.")
   save_config_to_gcs: bool = Field(False, description="If True, save config to GCS.")
   record_internal_nn_metrics: int = Field(0, description="Record internal neural network metrics.")
@@ -5398,6 +5564,14 @@ class Metrics(BaseModel):
   enable_wandb: bool = Field(False, description="Enable Weights & Biases logging.")
   wandb_project_name: str = Field("maxtext", description="Weights & Biases project name.")
   wandb_run_name: str = Field("", description="Weights & Biases run name. If empty, a default name is generated.")
+
+  @model_validator(mode="after")
+  def validate_mfu_peak_tflops_per_device(self) -> "Metrics":
+    """Fails fast on a non-finite or non-positive MFU peak; only None (peak undecided) or a positive number is valid."""
+    peak = self.mfu_peak_tflops_per_device
+    if peak is not None and not (math.isfinite(peak) and peak > 0):
+      raise ValueError(f"mfu_peak_tflops_per_device must be a positive finite number or None, got {peak}.")
+    return self
 
 
 class ManagedMLDiagnostics(BaseModel):
