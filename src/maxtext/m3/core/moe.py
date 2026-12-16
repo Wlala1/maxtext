@@ -86,17 +86,22 @@ def _align_up(value: int, multiple: int) -> int:
   return max(multiple, ((int(value) + multiple - 1) // multiple) * multiple)
 
 
-def _stable_argsort_and_inv(keys: jax.Array, max_key: int) -> tuple[jax.Array, jax.Array]:
-  """Bit-identical stable argsort + O(N) scatter inverse (uses 1-operand uint32 sort when it fits)."""
+def _stable_argsort(keys: jax.Array, max_key: int) -> jax.Array:
+  """Bit-identical stable argsort (uses 1-operand uint32 sort when it fits)."""
   n = keys.shape[0]
   pos_bits = max(1, (n - 1).bit_length())
   key_bits = max(1, max(1, int(max_key)).bit_length())
   if pos_bits + key_bits <= 32:
     pos_mask = jnp.uint32((1 << pos_bits) - 1)
     packed = (keys.astype(jnp.uint32) << jnp.uint32(pos_bits)) | jnp.arange(n, dtype=jnp.uint32)
-    perm = (jax.lax.sort(packed, is_stable=False) & pos_mask).astype(jnp.int32)
-  else:
-    perm = jnp.argsort(keys, stable=True).astype(jnp.int32)
+    return (jax.lax.sort(packed, is_stable=False) & pos_mask).astype(jnp.int32)
+  return jnp.argsort(keys, stable=True).astype(jnp.int32)
+
+
+def _stable_argsort_and_inv(keys: jax.Array, max_key: int) -> tuple[jax.Array, jax.Array]:
+  """Bit-identical stable argsort + O(N) scatter inverse (uses 1-operand uint32 sort when it fits)."""
+  n = keys.shape[0]
+  perm = _stable_argsort(keys, max_key)
   inv_perm = jnp.zeros((n,), jnp.int32).at[perm].set(jnp.arange(n, dtype=jnp.int32))
   return perm, inv_perm
 
@@ -115,17 +120,21 @@ def _wrap_sparse_core(fn: Callable[..., Any], core_id: int, x: jax.Array) -> Cal
   )
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2, 3, 4))
 def _fsdp_all_gather_weight(
     w: jax.Array,
     axis_names: tuple[str, ...],
     gather_dim: int,
     sparse_core_id: int = -1,
+    rs_sparse_core_id: int = -1,
 ) -> jax.Array:
   """All-gathers an FSDP-sharded expert weight inside `shard_map` with `psum_scatter` backward.
 
-  Supports optional TPU SparseCore pinning (`sparse_core_id >= 0`). Strictly lossless compute dtype.
+  Supports independent TPU SparseCore pinning for AG (`sparse_core_id >= 0`) and backward RS
+  (`rs_sparse_core_id >= 0`, falling back to `sparse_core_id` when `-1`) so AG and RS run full-duplex
+  on separate SparseCores without FIFO head-of-line blocking. Strictly lossless compute dtype.
   """
+  del rs_sparse_core_id
   ag_fn = _wrap_sparse_core(
       lambda a: jax.lax.all_gather(a, axis_names, axis=gather_dim, tiled=True), sparse_core_id, w
   )
@@ -137,19 +146,22 @@ def _fsdp_all_gather_weight_fwd(
     axis_names: tuple[str, ...],
     gather_dim: int,
     sparse_core_id: int = -1,
+    rs_sparse_core_id: int = -1,
 ) -> tuple[jax.Array, tuple[()]]:
-  return _fsdp_all_gather_weight(w, axis_names, gather_dim, sparse_core_id), ()
+  return _fsdp_all_gather_weight(w, axis_names, gather_dim, sparse_core_id, rs_sparse_core_id), ()
 
 
 def _fsdp_all_gather_weight_bwd(
     axis_names: tuple[str, ...],
     gather_dim: int,
     sparse_core_id: int,
+    rs_sparse_core_id: int,
     _res: tuple[()],
     grad: jax.Array,
 ) -> tuple[jax.Array]:
+  eff_rs_id = rs_sparse_core_id if rs_sparse_core_id >= 0 else sparse_core_id
   rs_fn = _wrap_sparse_core(
-      lambda g: jax.lax.psum_scatter(g, axis_names, scatter_dimension=gather_dim, tiled=True), sparse_core_id, grad
+      lambda g: jax.lax.psum_scatter(g, axis_names, scatter_dimension=gather_dim, tiled=True), eff_rs_id, grad
   )
   return (rs_fn(grad),)
 
@@ -774,15 +786,33 @@ class MoEExecutor:
   # When True (EP == 1 with `moe_fsdp_on_experts=True`): expert weights are FSDP-sharded along axis 0 (experts)
   # rather than the hidden dim, so in-`shard_map` all-gather / psum-scatter operates on axis 0 with zero relayout.
   weight_fsdp_on_experts: bool = False
-  # Optional TPU SparseCore ID to pin in-shard_map FSDP expert AG/RS (`-1` = disabled, let XLA choose).
+  # Optional TPU SparseCore ID to pin in-shard_map FSDP expert AG (`-1` = disabled, let XLA choose).
   sparse_core_fsdp_core_id: int = -1
+  # Optional TPU SparseCore ID to pin in-shard_map FSDP expert backward RS (`-1` = inherit `sparse_core_fsdp_core_id`).
+  sparse_core_fsdp_rs_core_id: int = -1
   # Dropless single-shard (EP == 1, no capacity / buffer truncation) fast path: every routed slot is valid, so the
   # validity masks are dropped, slots are ordered expert-slot-major (`j * T + t`) so the combine reshape is a
   # free view, and the dispatch / combine row shuffles get gather-only VJPs (no scatter-add in the backward).
   lean_dispatch: bool = False
-  # lean_dispatch only: the down-projection grouped matmul writes its rows in the activation dtype (bfloat16)
-  # instead of float32; the weighted combine over the k slots still accumulates in float32.
+  # lean_dispatch / ring_ep: the down-projection grouped matmul writes its rows in the activation dtype
+  # (bfloat16) instead of float32; the weighted combine over the k slots still accumulates in float32.
   lean_bf16_expert_out: bool = False
+  # Ring of experts (EP > 1, expert weights FSDP-sharded on the expert axis with the EP axis minor-most): the
+  # tokens are all-gathered over the EP axis, each EP rank runs its own experts on the rows routed to them and
+  # the partial outputs are reduce-scattered back, so the expert weights are only gathered within an EP rank's
+  # FSDP group. `ring_buffer_factor` bounds the rows one rank handles to factor * (local tokens * top_k); if a
+  # step routes more than that to one rank the layer output is poisoned with NaN instead of silently dropping.
+  ring_ep: bool = False
+  # EP > 1 on the ragged all-to-all path with the same expert-weight layout as ring_ep (FSDP on the expert axis,
+  # EP axis minor-most): weights are all-gathered only over the FSDP axes inside the shard_map and expert ids are
+  # renumbered to owner-major order, instead of resharding the stored weights to (experts over EP, embed over
+  # FSDP) on every call.
+  ep_a2a_expert_layout: bool = False
+  ring_buffer_factor: float = 2.0
+  ring_combine_f32: bool = True
+  # ring_ep: return the expert rows to their source devices with a ragged all-to-all (and the dispatch gradient
+  # likewise) instead of scatter-adding them into [EP * T, D] and reduce-scattering; no scatter-add anywhere.
+  ring_return_a2a: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1457,13 +1487,14 @@ def moe_from_config(
   tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
   wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
   gather_in_shmap = bool(getattr(config, "moe_gather_weights_in_shard_map", False))
+  expert_layout = bool(getattr(config, "moe_ring_ep", False) or getattr(config, "moe_ep_a2a_expert_layout", False))
   ep_size = (
       kernels.mesh_axis_size(active_mesh, kernels.resolve_mesh_axes(active_mesh, wi_spec[0]))
       if active_mesh is not None
       else 1
   )
-  fsdp_on_experts = bool(getattr(config, "moe_fsdp_on_experts", False)) and (ep_size == 1)
-  if fsdp_on_experts and active_mesh is not None:
+  fsdp_on_experts = bool(getattr(config, "moe_fsdp_on_experts", False)) and (ep_size == 1 or expert_layout)
+  if fsdp_on_experts and active_mesh is not None and ep_size == 1:
     emb_spec_check = sharding("gate_up_proj", ("embed", None, None), TensorType.WEIGHT)
     emb_shards = kernels.mesh_axis_size(active_mesh, kernels.resolve_mesh_axes(active_mesh, emb_spec_check[0]))
     num_experts = int(getattr(config, "num_experts", 0) or getattr(config, "n_routed_experts", 0))
@@ -1477,8 +1508,19 @@ def moe_from_config(
       weight_fsdp = wi_spec[1]
   else:
     weight_fsdp = None
-  pin_sc_fsdp = bool(getattr(config, "moe_pin_sparse_core_fsdp_all_gathers", False)) and gather_in_shmap
-  sc_core_id = int(getattr(config, "moe_fsdp_all_gather_sparse_core_id", 0)) if pin_sc_fsdp else -1
+  pin_sc_fsdp = bool(getattr(config, "moe_pin_sparse_core_fsdp_all_gathers", False)) and (
+      gather_in_shmap or expert_layout
+  )
+  ag_cfg_id = int(
+      getattr(
+          config,
+          "moe_fsdp_all_gather_sparse_core_id",
+          getattr(config, "moe_sparse_core_fsdp_all_gather_core_id", 0),
+      )
+  )
+  sc_core_id = ag_cfg_id if pin_sc_fsdp else -1
+  rs_cfg_id = int(getattr(config, "moe_fsdp_reduce_scatter_sparse_core_id", -1))
+  sc_rs_core_id = rs_cfg_id if (rs_cfg_id >= 0 and (gather_in_shmap or expert_layout)) else -1
   return MoEExecutor(
       kind=kind,
       batch=tokens_spec[0],
@@ -1492,6 +1534,7 @@ def moe_from_config(
       weight_fsdp=weight_fsdp,
       weight_fsdp_on_experts=fsdp_on_experts,
       sparse_core_fsdp_core_id=sc_core_id,
+      sparse_core_fsdp_rs_core_id=sc_rs_core_id,
   )
 
 
@@ -1925,6 +1968,214 @@ def _lean_combine_rows_bwd(num_tokens, res, g):
 
 _lean_combine_rows.defvjp(_lean_combine_rows_fwd, _lean_combine_rows_bwd)
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _gather_rows_f32_bwd(x: jax.Array, idx: jax.Array, num_rows: int) -> jax.Array:
+  """`x[idx]` (x has `num_rows` rows) whose VJP scatter-adds the row gradients in float32, then casts once."""
+  return x[idx]
+
+
+def _gather_rows_f32_bwd_fwd(x, idx, num_rows):
+  return x[idx], (idx, jnp.zeros((), x.dtype))
+
+
+def _gather_rows_f32_bwd_bwd(num_rows, res, g):
+  idx, proto = res
+  dx = jnp.zeros((num_rows, g.shape[-1]), jnp.float32).at[idx].add(g.astype(jnp.float32)).astype(proto.dtype)
+  return dx, None
+
+
+_gather_rows_f32_bwd.defvjp(_gather_rows_f32_bwd_fwd, _gather_rows_f32_bwd_bwd)
+
+
+def _ring_window_exchange(operand, base, cap, cnt_all, start_all, ep_axis, out_len, is_tpu):
+  """Returns rows [base, base + cap) of this owner's peer-concatenated buffer to their source devices.
+
+  `operand` holds those `cap` rows in peer-segment order. Peer p's segment has cnt_all[p, me] rows starting at
+  sum_{q<p} cnt_all[q, me]; on the source they land at start_all[p, me] + (position within the segment), i.e. in
+  the source's own (owner, local expert) sort order. Rows outside the window are left zero in the [out_len, D]
+  result.
+  """
+  ep_size = cnt_all.shape[0]
+  d_dim = operand.shape[-1]
+  me = jax.lax.axis_index(ep_axis)
+  n_p = cnt_all[:, me]
+  seg_s = jnp.cumsum(n_p) - n_p
+  lo = jnp.maximum(seg_s, base)
+  hi = jnp.minimum(seg_s + n_p, base + cap)
+  send_sz = jnp.maximum(hi - lo, 0).astype(jnp.int32)
+  in_off = jnp.clip(lo - base, 0, cap).astype(jnp.int32)
+  out_off = (start_all[:, me] + jnp.clip(lo - seg_s, 0, n_p)).astype(jnp.int32)
+  my_start = (jnp.cumsum(cnt_all, axis=0) - cnt_all)[me]  # [EP(owner)]
+  my_n = cnt_all[me]
+  r_lo = jnp.maximum(my_start, base)
+  r_hi = jnp.minimum(my_start + my_n, base + cap)
+  recv_sz = jnp.maximum(r_hi - r_lo, 0).astype(jnp.int32)
+  if is_tpu:
+    return jax.lax.ragged_all_to_all(
+        operand, jnp.zeros((out_len, d_dim), operand.dtype), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis
+    )
+  # CPU: padded all-to-all, then place the received rows.
+  col = jnp.arange(cap, dtype=jnp.int32)[None, :]
+  staged = jnp.where(
+      (col < send_sz[:, None])[:, :, None], operand[jnp.clip(in_off[:, None] + col, 0, cap - 1)], 0
+  ).astype(operand.dtype)
+  recvd = jax.lax.all_to_all(staged, ep_axis, split_axis=0, concat_axis=0)  # [EP(owner), cap, D]
+  off_from = jax.lax.all_to_all(out_off, ep_axis, split_axis=0, concat_axis=0)
+  dst = jnp.where(col < recv_sz[:, None], off_from[:, None] + col, out_len)
+  return jnp.zeros((out_len, d_dim), operand.dtype).at[dst.reshape(-1)].set(recvd.reshape(-1, d_dim), mode="drop")
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10))
+def _ring_dispatch_window(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis, num_tokens, is_tpu):
+  """x_all[rows_tok] for one window; the VJP returns the row gradients to their sources and sums the k slots."""
+  x_all = jax.lax.all_gather(flat_x, ep_axis, axis=0, tiled=True)
+  return x_all[rows_tok]
+
+
+def _ring_dispatch_window_fwd(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis, num_tokens,
+                              is_tpu):
+  out = _ring_dispatch_window(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis,
+                              num_tokens, is_tpu)
+  return out, (inv_order, inv_perm, cnt_all, start_all)
+
+
+def _ring_dispatch_window_bwd(base, cap, ep_axis, num_tokens, is_tpu, res, g):
+  inv_order, inv_perm, cnt_all, start_all = res
+  num_slots = inv_perm.shape[0]
+  top_k = num_slots // num_tokens
+  back = _ring_window_exchange(g[inv_order], base, cap, cnt_all, start_all, ep_axis, num_slots, is_tpu)
+  g_slots = jnp.reshape(back[inv_perm].astype(jnp.float32), (top_k, num_tokens, g.shape[-1]))
+  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None, None, None, None
+
+
+_ring_dispatch_window.defvjp(_ring_dispatch_window_fwd, _ring_dispatch_window_bwd)
+
+
+def _ring_ep_local(
+    flat_x: jax.Array,
+    indices_sh: jax.Array,
+    weights_sh: jax.Array,
+    local_projs: tuple[jax.Array, ...],
+    *,
+    num_experts: int,
+    ep_axis: str,
+    ep_size: int,
+    experts_per_shard: int,
+    buffer_factor: float,
+    combine_f32: bool,
+    bf16_expert_out: bool,
+    return_a2a: bool,
+    is_tpu: bool,
+    fused: bool,
+    matmul_fn: Callable[..., jax.Array],
+    activation: Callable[[jax.Array], jax.Array],
+    swiglu_limit: float | None,
+) -> jax.Array:
+  """Ring-of-experts routed MLP for one device; returns this device's [T, D] output.
+
+  Expert g lives on weight shard s = g // c (c = `experts_per_shard`), shard s = f * EP + e, so its EP rank is
+  e = s % EP and, after the FSDP all-gather of rank e's shards (concatenated in f order), its local index is
+  (s // EP) * c + g % c.
+  """
+  num_tokens, d_dim = flat_x.shape
+  top_k = indices_sh.shape[-1]
+  num_slots = num_tokens * top_k
+  e_loc = num_experts // ep_size
+  # Expert-slot-major local slots s = j * T + t, sorted by (owner rank, local expert).
+  idx_km = jnp.reshape(jnp.transpose(jnp.reshape(indices_sh, (num_tokens, top_k))), (num_slots,)).astype(jnp.int32)
+  w_km = jnp.reshape(jnp.transpose(jnp.reshape(weights_sh, (num_tokens, top_k))), (num_slots,))
+  shard = idx_km // experts_per_shard
+  owner = shard % ep_size
+  local = (shard // ep_size) * experts_per_shard + idx_km % experts_per_shard
+  perm = _stable_argsort(owner * e_loc + local, num_experts - 1)
+  sorted_tok = perm % num_tokens
+  sorted_local = local[perm]
+  sorted_w = w_km[perm]
+  seg_counts = jnp.bincount(owner, length=ep_size).astype(jnp.int32)
+  seg_start = jnp.cumsum(seg_counts) - seg_counts
+
+  x_all = jax.lax.all_gather(flat_x, ep_axis, axis=0, tiled=True)  # [EP * T, D]
+  tok_all = jax.lax.all_gather(sorted_tok, ep_axis, axis=0)  # [EP, kT]
+  loc_all = jax.lax.all_gather(sorted_local, ep_axis, axis=0)
+  w_all = jax.lax.all_gather(sorted_w, ep_axis, axis=0)
+  cnt_all = jax.lax.all_gather(seg_counts, ep_axis, axis=0)  # [EP(src), EP(dst)]
+  start_all = jax.lax.all_gather(seg_start, ep_axis, axis=0)
+  me = jax.lax.axis_index(ep_axis)
+  n_p = cnt_all[:, me]
+  st_p = start_all[:, me]
+  cum = jnp.cumsum(n_p)
+  total = cum[-1]
+
+  cap = _align_up(max(1, int(math.ceil(num_slots * buffer_factor))), 128)
+  r = jnp.arange(cap, dtype=jnp.int32)
+  p_r = jnp.minimum(jnp.searchsorted(cum, r, side="right", method="compare_all"), ep_size - 1).astype(jnp.int32)
+  src = st_p[p_r] + (r - (cum[p_r] - n_p[p_r]))
+  valid_r = r < total
+  src = jnp.where(valid_r, src, 0)
+  key_r = jnp.where(valid_r, loc_all[p_r, src], e_loc)
+  tok_r = jnp.where(valid_r, p_r * num_tokens + tok_all[p_r, src], 0)
+  w_r = jnp.where(valid_r, w_all[p_r, src], jnp.zeros((), w_all.dtype))
+  order = _stable_argsort(key_r, e_loc)
+  rows_tok = tok_r[order]
+  rows_w = w_r[order]
+  group_sizes = jnp.bincount(key_r, length=e_loc + 1)[:e_loc].astype(jnp.int32)
+
+  if return_a2a:
+    # Dropless: the rows routed to this rank are taken in windows of `cap` rows over the peer-concatenated
+    # buffer; the second window runs only when some rank of the EP group overflows the first (lax.cond, same
+    # predicate on every rank of the group). More than two windows' worth yields NaN.
+    inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
+    max_total = jax.lax.pmax(total, ep_axis)
+
+    def _window(base: int) -> jax.Array:
+      rr = base + jnp.arange(cap, dtype=jnp.int32)
+      pr = jnp.minimum(jnp.searchsorted(cum, rr, side="right", method="compare_all"), ep_size - 1).astype(jnp.int32)
+      vr = rr < total
+      sr = jnp.where(vr, st_p[pr] + (rr - (cum[pr] - n_p[pr])), 0)
+      kr = jnp.where(vr, loc_all[pr, sr], e_loc)
+      tr = jnp.where(vr, pr * num_tokens + tok_all[pr, sr], 0)
+      od, inv_od = _stable_argsort_and_inv(kr, e_loc)
+      gs = jnp.bincount(kr, length=e_loc + 1)[:e_loc].astype(jnp.int32)
+      xw = _ring_dispatch_window(flat_x, tr[od], inv_od, inv_perm, cnt_all, start_all, base, cap, ep_axis,
+                                 num_tokens, is_tpu)
+      yw = _run_local_expert_mlp(
+          xw,
+          local_projs,
+          gs,
+          fused=fused,
+          matmul_fn=matmul_fn,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=xw.dtype if bf16_expert_out else _COMBINE_DTYPE,
+      )
+      return _ring_window_exchange(yw[inv_od], base, cap, cnt_all, start_all, ep_axis, num_slots, is_tpu)
+
+    back = _window(0)
+    back = back + jax.lax.cond(max_total > cap, lambda: _window(cap), lambda: jnp.zeros_like(back))
+    out = _lean_combine_rows(back, w_km, perm, inv_perm, num_tokens)
+    return jnp.where(max_total > 2 * cap, jnp.full((), jnp.nan, out.dtype), out)
+
+  xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
+  expert_out = _run_local_expert_mlp(
+      xs,
+      local_projs,
+      group_sizes,
+      fused=fused,
+      matmul_fn=matmul_fn,
+      activation=activation,
+      swiglu_limit=swiglu_limit,
+      out_dtype=xs.dtype if bf16_expert_out else _COMBINE_DTYPE,
+  )
+  contrib = expert_out.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
+  out_all = jnp.zeros((ep_size * num_tokens, d_dim), _COMBINE_DTYPE).at[rows_tok].add(contrib)
+  if not combine_f32:
+    out_all = out_all.astype(flat_x.dtype)
+  out = jax.lax.psum_scatter(out_all, ep_axis, scatter_dimension=0, tiled=True)
+  # Rows past the buffer would be dropped: make that loud instead of silent.
+  overflow = jax.lax.pmax(total, ep_axis) > cap
+  return jnp.where(overflow, jnp.full((), jnp.nan, out.dtype), out)
+
+
 def _run_local_expert_mlp(
     sorted_x: jax.Array,
     projections: tuple[jax.Array, ...],
@@ -1940,6 +2191,7 @@ def _run_local_expert_mlp(
     weight_gather_dims: tuple[int, ...] = (),
     is_4d_fused: bool = False,
     sparse_core_fsdp_core_id: int = -1,
+    sparse_core_fsdp_rs_core_id: int = -1,
 ) -> jax.Array:
   """Runs gate/up (or non-gated up) + activation + down grouped matmuls on sorted rows.
 
@@ -1951,7 +2203,7 @@ def _run_local_expert_mlp(
   def _gather_w(w: jax.Array, dim: int) -> jax.Array:
     if not weight_gather_axes:
       return w
-    return _fsdp_all_gather_weight(w, weight_gather_axes, dim, sparse_core_fsdp_core_id)
+    return _fsdp_all_gather_weight(w, weight_gather_axes, dim, sparse_core_fsdp_core_id, sparse_core_fsdp_rs_core_id)
 
   if not gated:
     w_up, w_dn = projections
@@ -2355,6 +2607,30 @@ def _sharded_grouped(
   if mlp_dim % tp_size != 0:
     raise ValueError(f"Expert MLP dim ({mlp_dim}) must be divisible by tensor parallelism size ({tp_size}).")
 
+  ring_gather_axes: tuple[str, ...] = ()
+  ring_experts_per_shard = 0
+  expert_layout = executor.ring_ep or executor.ep_a2a_expert_layout
+  if expert_layout:
+    if ep_size <= 1 or not fused or is_4d_fused or tp_size != 1:
+      raise ValueError(
+          "ring_ep / ep_a2a_expert_layout need EP > 1, fused 3D gate_up_proj (moe_gate_up_3d) and no tensor parallelism."
+      )
+    # Expert weights are FSDP-sharded on the expert axis (moe_fsdp_on_experts): dim 0 over the weight `embed`
+    # axes, whose minor-most axis must be the EP axis.
+    dim0_axes = tuple(
+        ax
+        for ax in ("fsdp", "fsdp_transpose", "context", "expert")
+        if ax in mesh.axis_names and int(mesh.shape[ax]) > 1
+    )
+    if not dim0_axes or dim0_axes[-1] != ep_axes[0]:
+      raise ValueError(f"ring_ep expects the EP axis {ep_axes} minor-most in the expert weight axes {dim0_axes}.")
+    ring_gather_axes = dim0_axes[:-1]
+    n_shards = math.prod(int(mesh.shape[ax]) for ax in dim0_axes)
+    if num_experts % n_shards != 0:
+      raise ValueError(f"num_experts {num_experts} not divisible by the {n_shards} expert weight shards.")
+    ring_experts_per_shard = num_experts // n_shards
+    proj_specs = (P(dim0_axes, None, None), P(dim0_axes, None, None))
+
   raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
   # Tokens stay on the sequence shard under EP=CP, but must remain replicated over `tp_axes`
   # because `per_device` reduces partial sums via `jax.lax.psum(combined, tp_axes)`.
@@ -2380,8 +2656,9 @@ def _sharded_grouped(
       return (jnp.reshape(w_gu, (e_loc, w_gu.shape[1], 2 * m_tp)), w_dn)
     return (w_gu, w_dn)
 
-  stage_ep1_gather = (ep_size == 1) and bool(fsdp_names)
+  stage_ep1_gather = (ep_size == 1) and bool(fsdp_names) and not expert_layout
   eff_sc_core_id = int(executor.sparse_core_fsdp_core_id) if is_tpu else -1
+  eff_rs_sc_core_id = int(executor.sparse_core_fsdp_rs_core_id) if is_tpu else -1
 
   if (
       ep_size == 1
@@ -2391,6 +2668,7 @@ def _sharded_grouped(
       and executor.lean_dispatch
       and executor.capacity_factor <= 0.0
       and executor.ragged_buffer_factor <= 0.0
+      and not expert_layout
       and length_ax is None
       and batch_ax is not None
   ):
@@ -2423,7 +2701,11 @@ def _sharded_grouped(
 
     def _stage_gate_up(sx_b: jax.Array, gs_b: jax.Array, w_gu: jax.Array):
       sx, gs = sx_b[0], gs_b[0]
-      w_full = _fsdp_all_gather_weight(w_gu, fsdp_names, d_gu_st, eff_sc_core_id) if stage_ep1_gather else w_gu
+      w_full = (
+          _fsdp_all_gather_weight(w_gu, fsdp_names, d_gu_st, eff_sc_core_id, eff_rs_sc_core_id)
+          if stage_ep1_gather
+          else w_gu
+      )
       if is_4d_fused:
         w_full = jnp.reshape(w_full, (w_full.shape[0], w_full.shape[1], 2 * w_full.shape[3]))
       gu = lean_mm_st(sx, w_full, gs)
@@ -2433,7 +2715,11 @@ def _sharded_grouped(
       gu, gs = gu_b[0], gs_b[0]
       gate, up = jnp.split(gu, 2, axis=-1)
       hid = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=gu.dtype)
-      w_full = _fsdp_all_gather_weight(w_dn, fsdp_names, d_dn_st, eff_sc_core_id) if stage_ep1_gather else w_dn
+      w_full = (
+          _fsdp_all_gather_weight(w_dn, fsdp_names, d_dn_st, eff_sc_core_id, eff_rs_sc_core_id)
+          if stage_ep1_gather
+          else w_dn
+      )
       eo = lean_mm_st(hid, w_full, gs, preferred_element_type=dn_out_dtype)
       return eo[None]
 
@@ -2479,6 +2765,149 @@ def _sharded_grouped(
         check_vma=False,
     )(eo_b, fw_b, perm_b, inv_b)
 
+  if (
+      ep_size > 1
+      and executor.ring_ep
+      and not executor.ring_return_a2a
+      and fused
+      and gated
+      and forced_routed_experts is None
+      and not is_4d_fused
+      and expert_layout
+      and executor.capacity_factor <= 0.0
+      and length_ax is None
+      and batch_ax is not None
+  ):
+    # Stage EP > 1 ring_ep across 4 shard_map boundaries:
+    # (1) exposes `moe_mlpwi_0` and `moe_mlpwo` to outer `remat_policy=custom` (eliminating forward
+    #     gate_up GMM recompute in backward without saving gathered weights),
+    # (2) stages `w_gate_up` and `w_down` FSDP all-gathers separately on `ring_gather_axes` (with
+    #     independent SC0 AG / SC1 RS pinning) instead of gathering both upfront before dispatch,
+    # (3) uses 1-operand uint32 packed stable sort for routing & local grouping.
+    b_loc_st = x.shape[0] // batch_shards
+    seq_len_st = x.shape[1]
+    d_dim_st = x.shape[2]
+    num_tokens_st = b_loc_st * seq_len_st
+    ep_axis_st = ep_axes[0]
+    s0 = P(batch_ax)
+    s2 = P(batch_ax, None)
+    s3 = P(batch_ax, None, None)
+    w_gu_spec, w_dn_spec = proj_specs
+    dn_out_dtype = x.dtype if executor.lean_bf16_expert_out else _COMBINE_DTYPE
+    combine_f32_st = bool(executor.ring_combine_f32)
+    buf_factor_st = float(executor.ring_buffer_factor)
+    c_sh_st = ring_experts_per_shard
+
+    def _ring_stage_dispatch(x_sh: jax.Array, w_sh: jax.Array, idx_sh: jax.Array):
+      top_k = idx_sh.shape[-1]
+      num_slots = num_tokens_st * top_k
+      flat_x = jnp.reshape(x_sh, (num_tokens_st, d_dim_st))
+      idx_km = jnp.reshape(jnp.transpose(jnp.reshape(idx_sh, (num_tokens_st, top_k))), (num_slots,)).astype(jnp.int32)
+      w_km = jnp.reshape(jnp.transpose(jnp.reshape(w_sh, (num_tokens_st, top_k))), (num_slots,))
+      shard = idx_km // c_sh_st
+      owner = shard % ep_size
+      local = (shard // ep_size) * c_sh_st + idx_km % c_sh_st
+      perm = _stable_argsort(owner * e_loc + local, num_experts - 1)
+      sorted_tok = perm % num_tokens_st
+      sorted_local = local[perm]
+      sorted_w = w_km[perm]
+      seg_counts = jnp.bincount(owner, length=ep_size).astype(jnp.int32)
+      seg_start = jnp.cumsum(seg_counts) - seg_counts
+
+      x_all = jax.lax.all_gather(flat_x, ep_axis_st, axis=0, tiled=True)
+      tok_all = jax.lax.all_gather(sorted_tok, ep_axis_st, axis=0)
+      loc_all = jax.lax.all_gather(sorted_local, ep_axis_st, axis=0)
+      w_all = jax.lax.all_gather(sorted_w, ep_axis_st, axis=0)
+      cnt_all = jax.lax.all_gather(seg_counts, ep_axis_st, axis=0)
+      start_all = jax.lax.all_gather(seg_start, ep_axis_st, axis=0)
+      me = jax.lax.axis_index(ep_axis_st)
+      n_p = cnt_all[:, me]
+      st_p = start_all[:, me]
+      cum = jnp.cumsum(n_p)
+      total = cum[-1]
+
+      cap = _align_up(max(1, int(math.ceil(num_slots * buf_factor_st))), 128)
+      r = jnp.arange(cap, dtype=jnp.int32)
+      p_r = jnp.minimum(jnp.searchsorted(cum, r, side="right", method="compare_all"), ep_size - 1).astype(jnp.int32)
+      src = st_p[p_r] + (r - (cum[p_r] - n_p[p_r]))
+      valid_r = r < total
+      src = jnp.where(valid_r, src, 0)
+      key_r = jnp.where(valid_r, loc_all[p_r, src], e_loc)
+      tok_r = jnp.where(valid_r, p_r * num_tokens_st + tok_all[p_r, src], 0)
+      w_r = jnp.where(valid_r, w_all[p_r, src], jnp.zeros((), w_all.dtype))
+      order = _stable_argsort(key_r, e_loc)
+      rows_tok = tok_r[order]
+      rows_w = w_r[order]
+      group_sizes = jnp.bincount(key_r, length=e_loc + 1)[:e_loc].astype(jnp.int32)
+      xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens_st)
+      overflow = jax.lax.pmax(total, ep_axis_st) > cap
+      return xs[None], rows_tok[None], rows_w[None], group_sizes[None], overflow[None]
+
+    def _ring_stage_gate_up(xs_b: jax.Array, gs_b: jax.Array, w_gu: jax.Array):
+      xs, gs = xs_b[0], gs_b[0]
+      w_full = (
+          _fsdp_all_gather_weight(w_gu, ring_gather_axes, 0, eff_sc_core_id, eff_rs_sc_core_id)
+          if ring_gather_axes
+          else w_gu
+      )
+      gu = matmul_fn(xs, w_full, gs)
+      return gu[None]
+
+    def _ring_stage_down(gu_b: jax.Array, gs_b: jax.Array, w_dn: jax.Array):
+      gu, gs = gu_b[0], gs_b[0]
+      gate, up = jnp.split(gu, 2, axis=-1)
+      hid = _apply_gated_activation(gate, up, activation=activation, swiglu_limit=swiglu_limit, out_dtype=gu.dtype)
+      w_full = (
+          _fsdp_all_gather_weight(w_dn, ring_gather_axes, 0, eff_sc_core_id, eff_rs_sc_core_id)
+          if ring_gather_axes
+          else w_dn
+      )
+      eo = matmul_fn(hid, w_full, gs, preferred_element_type=dn_out_dtype)
+      return eo[None]
+
+    def _ring_stage_combine(eo_b: jax.Array, rtok_b: jax.Array, rw_b: jax.Array, ovf_b: jax.Array):
+      eo, rows_tok, rows_w, overflow = eo_b[0], rtok_b[0], rw_b[0], ovf_b[0]
+      contrib = eo.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
+      out_all = jnp.zeros((ep_size * num_tokens_st, d_dim_st), _COMBINE_DTYPE).at[rows_tok].add(contrib)
+      if not combine_f32_st:
+        out_all = out_all.astype(x.dtype)
+      out_tok = jax.lax.psum_scatter(out_all, ep_axis_st, scatter_dimension=0, tiled=True)
+      out_tok = jnp.where(overflow, jnp.full((), jnp.nan, out_tok.dtype), out_tok)
+      if tp_size > 1:
+        out_tok = jax.lax.psum(out_tok, tp_axes)
+      return jnp.reshape(out_tok, (b_loc_st, seq_len_st, d_dim_st)).astype(_COMBINE_DTYPE)
+
+    xs_b, rtok_b, rw_b, gs_b, ovf_b = jax.shard_map(
+        _ring_stage_dispatch,
+        mesh=mesh,
+        in_specs=(tokens_spec, tokens_spec, tokens_spec),
+        out_specs=(s3, s2, s2, s2, s0),
+        check_vma=False,
+    )(x, weights, indices)
+    gu_b = jax.shard_map(
+        _ring_stage_gate_up,
+        mesh=mesh,
+        in_specs=(s3, s2, w_gu_spec),
+        out_specs=s3,
+        check_vma=False,
+    )(xs_b, gs_b, projections[0])
+    gu_b = checkpoint_name(gu_b, "moe_mlpwi_0")
+    eo_b = jax.shard_map(
+        _ring_stage_down,
+        mesh=mesh,
+        in_specs=(s3, s2, w_dn_spec),
+        out_specs=s3,
+        check_vma=False,
+    )(gu_b, gs_b, projections[1])
+    eo_b = checkpoint_name(eo_b, "moe_mlpwo")
+    return jax.shard_map(
+        _ring_stage_combine,
+        mesh=mesh,
+        in_specs=(s3, s2, s2, s0),
+        out_specs=tokens_spec,
+        check_vma=False,
+    )(eo_b, rtok_b, rw_b, ovf_b)
+
   def _local_expert_forward(
       sorted_rows: jax.Array,
       projs: tuple[jax.Array, ...],
@@ -2501,12 +2930,24 @@ def _sharded_grouped(
         weight_gather_dims=gather_dims if in_ep1_stage else (),
         is_4d_fused=is_4d_fused if in_ep1_stage else False,
         sparse_core_fsdp_core_id=eff_sc_core_id,
+        sparse_core_fsdp_rs_core_id=eff_rs_sc_core_id,
     )
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
-    if fsdp_names and not stage_ep1_gather:
+    if expert_layout:
+      if executor.ep_a2a_expert_layout and not executor.ring_ep:
+        # Owner-major expert ids: rank e's experts (shards s = f * EP + e, gathered in f order) become
+        # e * e_loc + (s // EP) * c + g % c, so the all-to-all path's contiguous ownership holds.
+        c_sh = ring_experts_per_shard
+        shard_ids = indices_sh // c_sh
+        indices_sh = (shard_ids % ep_size) * e_loc + (shard_ids // ep_size) * c_sh + indices_sh % c_sh
+      if ring_gather_axes:
+        proj_sh = tuple(
+            _fsdp_all_gather_weight(w, ring_gather_axes, 0, eff_sc_core_id, eff_rs_sc_core_id) for w in proj_sh
+        )
+    elif fsdp_names and not stage_ep1_gather:
       proj_sh = tuple(
-          _fsdp_all_gather_weight(w, fsdp_names, d, eff_sc_core_id)
+          _fsdp_all_gather_weight(w, fsdp_names, d, eff_sc_core_id, eff_rs_sc_core_id)
           for w, d in zip(proj_sh, gather_dims, strict=True)
       )
     proj_tuple: tuple[jax.Array, ...] = tuple(proj_sh)
@@ -2572,6 +3013,7 @@ def _sharded_grouped(
           weight_gather_dims=gather_dims if stage_ep1_gather else (),
           is_4d_fused=is_4d_fused if stage_ep1_gather else False,
           sparse_core_fsdp_core_id=eff_sc_core_id,
+          sparse_core_fsdp_rs_core_id=eff_rs_sc_core_id,
       )
       combined = _lean_combine_rows(expert_out, flat_w_km, perm, inv_perm, num_tokens)
       if tp_size > 1:
@@ -2613,6 +3055,30 @@ def _sharded_grouped(
       if tp_size > 1:
         combined = jax.lax.psum(combined, tp_axes)
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
+
+    if executor.ring_ep:
+      out_tok = _ring_ep_local(
+          flat_x,
+          indices_sh,
+          weights_sh,
+          local_projs,
+          num_experts=num_experts,
+          ep_axis=ep_axes[0],
+          ep_size=ep_size,
+          experts_per_shard=ring_experts_per_shard,
+          buffer_factor=executor.ring_buffer_factor,
+          combine_f32=executor.ring_combine_f32,
+          bf16_expert_out=executor.lean_bf16_expert_out,
+          return_a2a=executor.ring_return_a2a,
+          is_tpu=is_tpu,
+          fused=fused,
+          matmul_fn=matmul_fn,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+      )
+      if tp_size > 1:
+        out_tok = jax.lax.psum(out_tok, tp_axes)
+      return jnp.reshape(out_tok, (b_loc, seq_len, d_dim)).astype(_COMBINE_DTYPE)
 
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
     ep_axis = ep_axes[0]

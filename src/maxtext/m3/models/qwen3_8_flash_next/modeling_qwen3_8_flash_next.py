@@ -2604,6 +2604,7 @@ class Qwen3_8Experts(nnx.Module):
 
     amb_mesh = jax.sharding.get_abstract_mesh()
     use_meta = not amb_mesh.empty
+    expert_layout = bool(executor is not None and (executor.ring_ep or executor.ep_a2a_expert_layout))
     eff_fsdp_on_experts = fsdp_on_experts
     if eff_fsdp_on_experts and use_meta:
       wi_spec_check = sharding_obj("wi_0", ("experts", "expert_embed", "expert_mlp"), m3_moe.TensorType.WEIGHT)
@@ -2611,7 +2612,7 @@ class Qwen3_8Experts(nnx.Module):
       ep_shards = m3_kernels.mesh_axis_size(amb_mesh, ep_axes)
       emb_axes = m3_kernels.resolve_mesh_axes(amb_mesh, sharding_obj("gate_up_proj", ("embed", None, None))[0])
       emb_shards = m3_kernels.mesh_axis_size(amb_mesh, emb_axes)
-      if ep_shards > 1 or (emb_shards > 1 and num_experts % emb_shards != 0):
+      if (ep_shards > 1 and not expert_layout) or (emb_shards > 1 and num_experts % emb_shards != 0):
         eff_fsdp_on_experts = False
 
     if executor is not None:
@@ -3080,39 +3081,136 @@ def _frozen_embed_lookup(embed: nnx.Embed, ids: jax.Array, table: jax.Array | No
 def _routed_rows_local(table: jax.Array, ids: jax.Array, axes: tuple[str, ...], num_shards: int, capacity: int) -> jax.Array:
   """Per-shard body of `routed_frozen_lookup`: exact lookup of `ids` (any shape) in a row-sharded table.
 
-  Each id is sent to the shard owning its row with one `all_to_all`, the owner gathers the row from its local
-  block, and a second `all_to_all` sends the rows back. Every shard sends at most `capacity` ids to each owner
-  per round; rounds repeat until the fullest (shard, owner) bucket of the whole mesh is drained, so no id is ever
-  dropped (with hashed ids one round is the normal case).
+  Inverts `order` into an `int32` index (`1.8 MB`) before the loop instead of scattering the full
+  `[n, feat]` BF16 result (`147 MB`) afterwards, and fills unused request slots with strided dummy
+  indices to avoid HBM bank conflicts on `table[0]`.
   """
   rows_per_shard, feat = table.shape
   flat = ids.reshape(-1).astype(jnp.int32)
   n = flat.shape[0]
   owner = flat // rows_per_shard
   local_row = flat - owner * rows_per_shard
-  order = jnp.argsort(owner, stable=True)
-  s_owner, s_row = owner[order], local_row[order]
+  order = jnp.argsort(owner, stable=True).astype(jnp.int32)
+  inv_order = jnp.zeros((n,), jnp.int32).at[order].set(jnp.arange(n, dtype=jnp.int32))
   counts = jnp.zeros((num_shards,), jnp.int32).at[owner].add(1)
   starts = jnp.cumsum(counts) - counts
-  pos = jnp.arange(n, dtype=jnp.int32) - starts[s_owner]
+  # `pos_u[u]` is the exact per-owner slot index of original element `u` (no final BF16 scatter needed!).
+  pos_u = inv_order - starts[owner]
   rounds = (jax.lax.pmax(jnp.max(counts), axes) + capacity - 1) // capacity
+  dummy_row = jnp.broadcast_to(
+      ((jnp.arange(capacity + 1, dtype=jnp.int32) * 17) % max(1, rows_per_shard))[None, :],
+      (num_shards, capacity + 1),
+  )
 
-  def _round(r, out_sorted):
-    in_round = (pos >= r * capacity) & (pos < (r + 1) * capacity)
-    slot = jnp.where(in_round, pos - r * capacity, capacity)  # out-of-round ids land in a dropped extra column
-    req = jnp.zeros((num_shards, capacity + 1), jnp.int32).at[s_owner, slot].set(s_row)[:, :capacity]
+  def _round(r, out):
+    in_round = (pos_u >= r * capacity) & (pos_u < (r + 1) * capacity)
+    slot = jnp.where(in_round, pos_u - r * capacity, capacity)  # out-of-round ids land in dropped extra column
+    req = dummy_row.at[owner, slot].set(local_row)[:, :capacity]
     got = jax.lax.all_to_all(req, axes, 0, 0, tiled=False)  # [requester, capacity] rows asked of this shard
     rows = jnp.take(table, got.reshape(-1), axis=0).reshape(num_shards, capacity, feat)
     back = jax.lax.all_to_all(rows, axes, 0, 0, tiled=False)  # [owner, capacity, feat] answers to this shard
-    mine = back[s_owner, jnp.minimum(slot, capacity - 1)]
-    return jnp.where(in_round[:, None], mine, out_sorted)
+    mine = back[owner, jnp.minimum(slot, capacity - 1)]
+    return jnp.where(in_round[:, None], mine, out)
 
-  out_sorted = jax.lax.fori_loop(0, rounds, _round, jnp.zeros((n, feat), table.dtype))
-  out = jnp.zeros_like(out_sorted).at[order].set(out_sorted)
+  out = jax.lax.fori_loop(0, rounds, _round, jnp.zeros((n, feat), table.dtype))
   return out.reshape(*ids.shape, feat)
 
 
-def routed_frozen_lookup(table: jax.Array, ids: jax.Array, batch_axes: tuple[str, ...], mesh: Any) -> jax.Array | None:
+def _ple_ragged_a2a(
+    operand: jax.Array,
+    out_buf: jax.Array,
+    input_offsets: jax.Array,
+    send_sizes: jax.Array,
+    output_offsets: jax.Array,
+    recv_sizes: jax.Array,
+    *,
+    axis_name: str,
+    is_tpu: bool,
+) -> jax.Array:
+  """Dispatches to native `jax.lax.ragged_all_to_all` on TPU and bit-identical `all_to_all` on CPU."""
+  if is_tpu:
+    return jax.lax.ragged_all_to_all(
+        operand, out_buf, input_offsets, send_sizes, output_offsets, recv_sizes, axis_name=axis_name
+    )
+  in_len = operand.shape[0]
+  out_len = out_buf.shape[0]
+  cap = max(1, min(int(in_len), int(out_len)))
+  col = jnp.arange(cap, dtype=jnp.int32)[None, :]
+  safe_g = jnp.clip(input_offsets[:, None] + col, 0, max(int(in_len) - 1, 0))
+  staged = operand[safe_g]
+  recvd = jax.lax.all_to_all(staged, axis_name, split_axis=0, concat_axis=0)
+  recv_out_off = jax.lax.all_to_all(output_offsets, axis_name, split_axis=0, concat_axis=0)
+  dst_pos = recv_out_off[:, None] + col
+  valid = col < recv_sizes[:, None]
+  padded = jnp.concatenate([out_buf, jnp.zeros((1,) + out_buf.shape[1:], out_buf.dtype)], axis=0)
+  flat_dst = jnp.where(valid, jnp.minimum(dst_pos, out_len), out_len).reshape(-1)
+  flat_val = recvd.reshape((-1,) + out_buf.shape[1:])
+  return padded.at[flat_dst].set(flat_val)[:out_len]
+
+
+def _routed_rows_ragged_a2a_local(
+    table: jax.Array,
+    ids: jax.Array,
+    axis_name: str,
+    num_shards: int,
+    cap_total: int,
+    is_tpu: bool = True,
+) -> jax.Array:
+  """Single-pass zero-loop `ragged_all_to_all` PLE lookup: exact 1.0x send/recv, zero `%while` barrier."""
+  rows_per_shard, feat = table.shape
+  flat = ids.reshape(-1).astype(jnp.int32)
+  n = flat.shape[0]
+  owner = flat // rows_per_shard
+  local_row = flat - owner * rows_per_shard
+  order = jnp.argsort(owner, stable=True).astype(jnp.int32)
+  inv_order = jnp.zeros((n,), jnp.int32).at[order].set(jnp.arange(n, dtype=jnp.int32))
+  s_row = local_row[order]
+  send_sizes = jnp.bincount(owner, length=num_shards).astype(jnp.int32)
+  send_offsets = jnp.cumsum(send_sizes) - send_sizes
+
+  counts_matrix = jax.lax.all_gather(send_sizes, axis_name, axis=0)  # [num_shards(src), num_shards(dst)]
+  send_offsets_all = jax.lax.all_gather(send_offsets, axis_name, axis=0)  # [num_shards(src), num_shards(dst)]
+  me = jax.lax.axis_index(axis_name)
+  recv_sizes = counts_matrix[:, me]
+  recv_offsets_all = jnp.cumsum(counts_matrix, axis=0) - counts_matrix  # [num_shards(src), num_shards(dst)]
+
+  req_out_buf = ((jnp.arange(cap_total, dtype=jnp.int32) * 17) % max(1, rows_per_shard))
+  got_rows = _ple_ragged_a2a(
+      s_row,
+      req_out_buf,
+      send_offsets,
+      send_sizes,
+      recv_offsets_all[me],
+      recv_sizes,
+      axis_name=axis_name,
+      is_tpu=is_tpu,
+  )
+  gathered = jnp.take(table, got_rows, axis=0)  # [cap_total, feat]
+  out_sorted = _ple_ragged_a2a(
+      gathered,
+      jnp.zeros((n, feat), table.dtype),
+      recv_offsets_all[:, me],
+      recv_sizes,
+      send_offsets_all[:, me],
+      send_sizes,
+      axis_name=axis_name,
+      is_tpu=is_tpu,
+  )
+  out = out_sorted[inv_order]
+  overflow = jax.lax.pmax(jnp.sum(recv_sizes), axis_name) > cap_total
+  out = jnp.where(overflow, jnp.full((), jnp.nan, out.dtype), out)
+  return out.reshape(*ids.shape, feat)
+
+
+def routed_frozen_lookup(
+    table: jax.Array,
+    ids: jax.Array,
+    batch_axes: tuple[str, ...],
+    mesh: Any,
+    *,
+    capacity_factor: float = 2.0,
+    use_ragged_a2a: bool = False,
+) -> jax.Array | None:
   """Looks up batch-sharded `ids` (b, ...) in a `table` sharded by rows over the same mesh axes.
 
   Returns `None` when the layout does not allow it (caller falls back to a plain gather). Forward only: the
@@ -3122,11 +3220,30 @@ def routed_frozen_lookup(table: jax.Array, ids: jax.Array, batch_axes: tuple[str
   if num_shards <= 1 or table.shape[0] % num_shards or ids.shape[0] % num_shards:
     return None
   per_shard_ids = math.prod(ids.shape) // num_shards
-  capacity = max(8, -(-2 * per_shard_ids // num_shards // 8) * 8)  # 2x the mean bucket, multiple of 8
   spec_ids = jax.sharding.PartitionSpec(batch_axes, *([None] * (ids.ndim - 1)))
   spec_out = jax.sharding.PartitionSpec(batch_axes, *([None] * ids.ndim))
+  if use_ragged_a2a and len(batch_axes) == 1:
+    # For large hashed batches (n >= 16k), 1.15x..1.25x is >100 sigma above mean; for tiny test batches,
+    # cap at n * num_shards so even degenerate all-to-one test inputs never overflow.
+    if per_shard_ids <= 4096:
+      cap_total = per_shard_ids * num_shards
+    else:
+      eff_cf = max(1.15, float(capacity_factor))
+      cap_total = max(per_shard_ids, int(math.ceil(per_shard_ids * eff_cf / 128.0)) * 128)
+    is_tpu = m3_kernels.is_tpu_mesh(mesh)
+    body = functools.partial(
+        _routed_rows_ragged_a2a_local,
+        axis_name=batch_axes[0],
+        num_shards=num_shards,
+        cap_total=cap_total,
+        is_tpu=is_tpu,
+    )
+  else:
+    eff_cf = max(1.05, float(capacity_factor))
+    capacity = max(8, int(math.ceil(eff_cf * per_shard_ids / num_shards / 8.0)) * 8)
+    body = functools.partial(_routed_rows_local, axes=batch_axes, num_shards=num_shards, capacity=capacity)
   return jax.shard_map(
-      functools.partial(_routed_rows_local, axes=batch_axes, num_shards=num_shards, capacity=capacity),
+      body,
       mesh=mesh,
       in_specs=(jax.sharding.PartitionSpec(batch_axes, None), spec_ids),
       out_specs=spec_out,
@@ -3153,6 +3270,8 @@ class Qwen3_8NGramEmbedding(nnx.Module):
       sharding: Sharding | None = None,
       routed_lookup: bool = False,
       table_gather_layout: bool = False,
+      routed_capacity_factor: float = 2.0,
+      use_ragged_a2a: bool = False,
       *,
       rngs: nnx.Rngs,
   ):
@@ -3163,6 +3282,8 @@ class Qwen3_8NGramEmbedding(nnx.Module):
     self.sharding = sharding or DefaultSharding()
     self.routed_lookup = routed_lookup
     self.table_gather_layout = table_gather_layout
+    self.routed_capacity_factor = float(routed_capacity_factor)
+    self.use_ragged_a2a = bool(use_ragged_a2a)
     self.ple_embed_dim = ple_embed_dim
     self.ngram_size = ngram_size
     self.heads_per_ngram = heads_per_ngram
@@ -3277,7 +3398,14 @@ class Qwen3_8NGramEmbedding(nnx.Module):
       batch_axes = ctx.batch_spec(input_ids.shape[0])
       if batch_axes:
         lookup_table = table if table is not None else self.ngram_embedding.embedding.get_value()
-        embeds = routed_frozen_lookup(lookup_table, ngram_ids, tuple(batch_axes), ctx.shmap_mesh)
+        embeds = routed_frozen_lookup(
+            lookup_table,
+            ngram_ids,
+            tuple(batch_axes),
+            ctx.shmap_mesh,
+            capacity_factor=self.routed_capacity_factor,
+            use_ragged_a2a=self.use_ragged_a2a,
+        )
         if embeds is not None:
           embeds = shard_batch(embeds.astype(self.ngram_embedding.dtype or lookup_table.dtype), self.sharding)
           return embeds.reshape(input_ids.shape[0], -1, self.ple_embed_dim)
@@ -3313,6 +3441,8 @@ class Qwen3_8PLELayer(nnx.Module):
       sharding: Sharding | None = None,
       routed_lookup: bool = False,
       table_gather_layout: bool = False,
+      routed_capacity_factor: float = 2.0,
+      use_ragged_a2a: bool = False,
       *,
       rngs: nnx.Rngs,
   ):
@@ -3338,6 +3468,8 @@ class Qwen3_8PLELayer(nnx.Module):
         sharding=sharding,
         routed_lookup=routed_lookup,
         table_gather_layout=table_gather_layout,
+        routed_capacity_factor=routed_capacity_factor,
+        use_ragged_a2a=use_ragged_a2a,
         rngs=rngs,
     )
 
@@ -3453,6 +3585,8 @@ def build_ple_layer(
       sharding=sharding,
       routed_lookup=bool(getattr(c, "ple_routed_lookup", False)),
       table_gather_layout=bool(c.ple_table_gather_layout),
+      routed_capacity_factor=float(getattr(c, "ple_routed_capacity_factor", 2.0)),
+      use_ragged_a2a=bool(getattr(c, "ple_use_ragged_a2a", False)),
       rngs=rngs,
   )
 
@@ -3540,6 +3674,17 @@ class Qwen3_8DecoderLayer(nnx.Module):
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     m3_moe.set_gmm_tile_m_override(int(getattr(c, "moe_gmm_tile_m", 0)), int(getattr(c, "moe_tgmm_tile_m", 0)))
     moe_executor = m3_moe.moe_from_config(c, sharding_obj)
+    if bool(getattr(c, "moe_ring_ep", False)):
+      moe_executor = dataclasses.replace(
+          moe_executor,
+          ring_ep=True,
+          ring_buffer_factor=float(getattr(c, "moe_ring_buffer_factor", 2.0)),
+          ring_combine_f32=bool(getattr(c, "moe_ring_combine_f32", True)),
+          ring_return_a2a=bool(getattr(c, "moe_ring_return_a2a", False)),
+          lean_bf16_expert_out=bool(getattr(c, "moe_lean_bf16_expert_out", False)),
+      )
+    if bool(getattr(c, "moe_ep_a2a_expert_layout", False)):
+      moe_executor = dataclasses.replace(moe_executor, ep_a2a_expert_layout=True)
     if bool(c.moe_lean_dispatch):
       moe_executor = dataclasses.replace(
           moe_executor,
@@ -3813,6 +3958,7 @@ def apply_scanned_cycles(
     prevent_cse: bool = True,
     peeled_prevent_cse: bool = True,
     unroll_single_scan: bool = False,
+    gather_small_kernels_once: bool = False,
     defer_final_combine: bool = False,
 ) -> Any:
   """Executes scan over stacked cycle weights with per-sublayer checkpointing.
@@ -4009,6 +4155,40 @@ def apply_scanned_cycles(
   def _take(tree, sl):
     return jax.tree.map(lambda v: v.replace(v.get_value()[sl]) if _is_nnx_var(v) else v[sl], tree, is_leaf=_is_nnx_var)
 
+  def _hoist_small_scanned_kernels(p_tree, n_cyc: int):
+    """Upstream `gather_scanned_kernels_once`: replicate small <=24 MiB/layer non-expert kernels once.
+
+    Casts normal kernels to compute dtype (BF16) before replicating; keeps Pallas HC weights
+    (`w_down/w_up/w_inject` inside `hyper_connection`) in their native dtype (FP32) so `hc_pallas`'s
+    FP32 backward `psum` never merges with a BF16 cast into a mixed-dtype `(bf16) all-reduce(f32)`
+    (which breaks SparseCore offload and caused a 52.0 ms TC barrier in XProf). Uses identity-bwd
+    sharding constraints so backward gradients keep their FSDP `reduce-scatter` sharding.
+    """
+    amb_mesh = jax.sharding.get_abstract_mesh()
+    if amb_mesh.empty:
+      return p_tree
+    limit_bytes = 24 * 1024 * 1024
+    comp_dt = jnp.dtype(cycles.gdn_0.mlp.dtype)
+    hc_native_dtype = {"attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer", "w_down", "w_up", "w_inject"}
+
+    def _maybe_rep(path, v):
+      path_keys = {str(getattr(k, "key", getattr(k, "attr", k))) for k in path}
+      if "experts" in path_keys or "gate_up_proj" in path_keys or "down_proj" in path_keys:
+        return v
+      arr = v.get_value() if _is_nnx_var(v) else v
+      if not hasattr(arr, "shape") or arr.ndim < 2 or not jnp.issubdtype(arr.dtype, jnp.floating):
+        return v
+      eff_dt = arr.dtype if (path_keys & hc_native_dtype) else comp_dt
+      per_layer_bytes = (arr.size // max(1, n_cyc)) * eff_dt.itemsize
+      if per_layer_bytes > limit_bytes:
+        return v
+      constrained = _hoist_bf16_rs_safe(arr, eff_dt, amb_mesh)
+      return v.replace(constrained) if _is_nnx_var(v) else constrained
+
+    return jax.tree_util.tree_map_with_path(_maybe_rep, p_tree, is_leaf=_is_nnx_var)
+
+  if gather_small_kernels_once:
+    sub_params = _hoist_small_scanned_kernels(sub_params, num_cycles)
   first_aux = None
   scan_params, scan_rests, cyc_ids, n_scan = sub_params, sub_rests, jnp.arange(num_cycles), num_cycles
   if peel:
@@ -4081,6 +4261,32 @@ def copy_unscanned_to_scanned(unscanned_decoder: Any, scanned_decoder: Any) -> N
     nnx.update(s.ple, nnx.state(getattr(u, f"layers_{u.ple_layer_id}").ple))
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _with_sharding_constraint_identity_bwd(x: jax.Array, sharding: Any) -> jax.Array:
+  """Applies a forward sharding constraint while leaving backward cotangent sharding unconstrained (RS-safe)."""
+  return jax.lax.with_sharding_constraint(x, sharding)
+
+
+def _wsc_id_bwd_fwd(x: jax.Array, sharding: Any):
+  return jax.lax.with_sharding_constraint(x, sharding), ()
+
+
+def _wsc_id_bwd_bwd(_sharding: Any, _res: Any, g: jax.Array):
+  return (g,)
+
+
+_with_sharding_constraint_identity_bwd.defvjp(_wsc_id_bwd_fwd, _wsc_id_bwd_bwd)
+
+
+def _hoist_bf16_rs_safe(arr: jax.Array, comp_dt: Any, amb_mesh: Any) -> jax.Array:
+  """Casts a small FSDP kernel to compute dtype and gathers once in forward while keeping RS on backward."""
+  casted = arr.astype(comp_dt)
+  if amb_mesh.empty or amb_mesh.size <= 1:
+    return casted
+  rep = jax.sharding.NamedSharding(amb_mesh, jax.sharding.PartitionSpec(*((None,) * casted.ndim)))
+  return _with_sharding_constraint_identity_bwd(casted, rep)
+
+
 # =================================================================================================
 # Multi-token prediction (MTP) draft block
 # =================================================================================================
@@ -4118,6 +4324,7 @@ class Qwen3_8MTPBlock(nnx.Module):
         rngs=rngs,
     )
     self.peeled_remat_prevent_cse = bool(getattr(config, "qwen38_peeled_remat_prevent_cse", True))
+    self.gather_small_kernels_once = bool(getattr(config, "gather_scanned_kernels_once", False))
 
   def __call__(
       self,
@@ -4140,12 +4347,24 @@ class Qwen3_8MTPBlock(nnx.Module):
     expected_embed_shape = (*hc_hidden_states.shape[:-1], self.emb_dim)
     if next_token_embeds.shape != expected_embed_shape:
       raise ValueError(f"next_token_embeds shape {next_token_embeds.shape} must match {expected_embed_shape}.")
-    e_proj = self.fc_embedding(self.pre_fc_norm_embedding(next_token_embeds))
+    e_norm = self.pre_fc_norm_embedding(next_token_embeds)
     h_norm = self.pre_fc_norm_hidden(hc_hidden_states).reshape(*hc_hidden_states.shape[:-1], self.hc_count, self.emb_dim)
     # Applied with the streams folded into the sequence, `[B, S * hc_count, E]`: on the 4-D form the partitioner
     # returns a wrong `fc_hidden` kernel gradient when the batch and the sequence are sharded on different mesh axes
     # (`fsdp` x `context`; seen with JAX 0.11.1 and 0.12.1).
-    h_proj = self.fc_hidden(h_norm.reshape(h_norm.shape[0], -1, self.emb_dim)).reshape(h_norm.shape)
+    h_norm_3d = h_norm.reshape(h_norm.shape[0], -1, self.emb_dim)
+    if self.gather_small_kernels_once:
+      # Hoist tiny 13.1 MB BF16 fc_embedding & fc_hidden kernels with identity-bwd so XLA runs full-K
+      # MXU GEMMs instead of K=80 windowed_dot_general (%while.831 = 12.40 ms bwd!) while preserving RS.
+      amb_mesh = jax.sharding.get_abstract_mesh()
+      dt = self.fc_embedding.dtype or e_norm.dtype
+      w_fc_e = _hoist_bf16_rs_safe(self.fc_embedding.kernel[...], dt, amb_mesh)
+      w_fc_h = _hoist_bf16_rs_safe(self.fc_hidden.kernel[...], dt, amb_mesh)
+      e_proj = jnp.dot(e_norm.astype(dt), w_fc_e)
+      h_proj = jnp.dot(h_norm_3d.astype(dt), w_fc_h).reshape(h_norm.shape)
+    else:
+      e_proj = self.fc_embedding(e_norm)
+      h_proj = self.fc_hidden(h_norm_3d).reshape(h_norm.shape)
     h_mtp_in = (h_proj + jnp.expand_dims(e_proj, axis=-2)).reshape(hc_hidden_states.shape)
     eff_policy = self.remat_policy if self.remat else None
     if self.remat and eff_policy is None:
@@ -4427,6 +4646,7 @@ class Qwen3_8Decoder(nnx.Module):
     self.scan_remat_prevent_cse = bool(getattr(c, "qwen38_scan_remat_prevent_cse", True))
     self.peeled_remat_prevent_cse = bool(getattr(c, "qwen38_peeled_remat_prevent_cse", True))
     self.unroll_single_scan_cycle = bool(getattr(c, "qwen38_unroll_single_scan_cycle", False))
+    self.gather_scanned_kernels_once = bool(getattr(c, "gather_scanned_kernels_once", False))
     if self.scan_layers:
       if int(config.inhomogeneous_layer_cycle_interval) != 4:
         raise ValueError(
@@ -4499,6 +4719,7 @@ class Qwen3_8Decoder(nnx.Module):
           prevent_cse=self.scan_remat_prevent_cse,
           peeled_prevent_cse=self.peeled_remat_prevent_cse,
           unroll_single_scan=self.unroll_single_scan_cycle,
+          gather_small_kernels_once=self.gather_scanned_kernels_once,
           defer_final_combine=(self.hyper_connection_mixer.kernel == "pallas"),
       )
       h, aux_list = res if return_aux else (res, [])

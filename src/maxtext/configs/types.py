@@ -3396,6 +3396,94 @@ class Qwen3_8FlashNext(BaseModel):
           " cutting ~19 GB/step HBM traffic across 6 GDN layers)."
       ),
   )
+  vocab_tiling_vocab_chunk_size: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Opt-in (0 = disabled): 2D vocab-chunked online-softmax linear CE chunk size inside unified tiled CE"
+          " (must divide vocab_size; e.g. 24832 or 12416 for Qwen3.8 V=248320). Never materializes full"
+          " [T_tile, V] FP32 logits in HBM (-13 to -18 GiB HBM, -50 to -75 ms/step)."
+      ),
+  )
+  vocab_tiling_3mm_chunked: bool = Field(
+      False,
+      description=(
+          "Opt-in (default OFF): 3-matmul unified Main+MTP linear CE with V-chunked online softmax (no 4th matmul"
+          " recompute, no FP32 [TS, V] in HBM, no dynamic-update-slice). Strictly lossless BF16/FP32."
+      ),
+  )
+  vocab_tiling_linear_ce_kernel: str = Field(
+      "jax",
+      description=(
+          "Kernel for 3-matmul unified linear CE when vocab_tiling_3mm_chunked=True: 'jax' (pure JAX V-chunked"
+          " online softmax + full-V dH/dW) or 'pallas' (TPU v7x Mosaic VMEM-fused 3-matmul linear CE)."
+      ),
+  )
+  vocab_tiling_rs_sparse_core_id: int = Field(
+      -1,
+      ge=-1,
+      description=(
+          "Opt-in (-1 = disabled): TPU SparseCore core_id (e.g. 1 = SC1) for pinning lm_head grad psum_scatter"
+          " inside unified tiled CE so it overlaps with MTP/decoder backward."
+      ),
+  )
+  ple_routed_capacity_factor: float = Field(
+      2.0,
+      gt=1.0,
+      description=(
+          "Capacity multiplier over mean bucket size for ple_routed_lookup (default 2.0; e.g. 1.25 cuts PLE"
+          " gather/all_to_all traffic by 37.5% while multi-round loop still guarantees zero dropped tokens)."
+      ),
+  )
+  ple_use_ragged_a2a: bool = Field(
+      False,
+      description=(
+          "Opt-in (default OFF): single-pass zero-loop ragged_all_to_all implementation for ple_routed_lookup,"
+          " cutting PLE gather/A2A traffic by 50% (exact 1.0x) and allowing XLA LHS overlap with Layer 0."
+      ),
+  )
+  moe_fsdp_reduce_scatter_sparse_core_id: int = Field(
+      -1,
+      ge=-1,
+      description=(
+          "Opt-in (-1 = follow moe_fsdp_all_gather_sparse_core_id): dedicated TPU SparseCore core_id (e.g. 1)"
+          " for MoE FSDP weight-gradient psum_scatter so AG (SC0) and RS (SC1) execute concurrently."
+      ),
+  )
+  moe_ring_ep: bool = Field(
+      False,
+      description=(
+          "m3 MoE with expert parallelism (ici_expert_parallelism > 1): ring of experts. Tokens are all-gathered"
+          " over the EP axis, each EP rank runs its experts on the rows routed to them, partial outputs are"
+          " reduce-scattered back; expert weights are only all-gathered inside an EP rank's FSDP group. Needs"
+          " moe_gate_up_3d and moe_fsdp_on_experts."
+      ),
+  )
+  moe_ep_a2a_expert_layout: bool = Field(
+      False,
+      description=(
+          "m3 MoE, EP > 1 without moe_ring_ep: keep the expert weights in the moe_fsdp_on_experts layout on the"
+          " ragged all-to-all path (gather over FSDP only inside the shard_map, renumber expert ids owner-major)."
+      ),
+  )
+  moe_ring_buffer_factor: float = Field(
+      2.0,
+      description=(
+          "moe_ring_ep: rows one EP rank handles per layer, as a multiple of (local tokens x top_k). A step that"
+          " routes more than that to one rank yields NaN (never silently drops tokens)."
+      ),
+  )
+  moe_ring_return_a2a: bool = Field(
+      False,
+      description=(
+          "moe_ring_ep: send the expert rows (and, in the backward, the dispatch row gradients) back to their source"
+          " devices with a ragged all-to-all instead of scatter-adding into [EP * T, D] and reduce-scattering."
+      ),
+  )
+  moe_ring_combine_f32: bool = Field(
+      True,
+      description="moe_ring_ep: reduce-scatter the partial expert outputs in float32 (False: activation dtype).",
+  )
 
 
 class KimiK3(BaseModel):

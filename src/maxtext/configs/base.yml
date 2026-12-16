@@ -511,6 +511,7 @@ moe_pin_sparse_core_ep_all_gathers: false
 moe_pin_sparse_core_fsdp_all_gathers: false
 moe_pin_sparse_core_fsdp_all_gathers_fwd_only: false
 moe_fsdp_all_gather_sparse_core_id: 0
+moe_fsdp_reduce_scatter_sparse_core_id: -1
 moe_ep_all_gather_sparse_core_id: 1
 # tunable tiling dimensions used for mlp gmm
 # megablox/jax ragged dot - supports forward pass only (6 configs: `wi_tile_fwd...` and `wo_tile_fwd_...`)
@@ -1222,6 +1223,10 @@ num_vocab_tiling: 1
 # reuses it instead of re-gathering per chunk. Faster when steps are short enough to expose
 # the gathers; holds the gathered head in memory for the backward.
 vocab_tiling_ag_once: false
+vocab_tiling_vocab_chunk_size: 0
+vocab_tiling_3mm_chunked: false
+vocab_tiling_linear_ce_kernel: "jax"
+vocab_tiling_rs_sparse_core_id: -1
 
 # Tokenizer
 vocab_size: 32_000 # powers of 2 for sharding
