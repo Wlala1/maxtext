@@ -32,6 +32,11 @@ from maxtext.utils.sharding import (
     mesh_axes_for_dim,
 )
 from maxtext.common.common_types import ShardMode
+from maxtext.kernels.linear_ce_pallas import (
+    can_use_linear_ce_pallas,
+    linear_ce_bwd_pallas,
+    linear_ce_fwd_pallas,
+)
 
 
 # Logical axis of the flattened batch x sequence dimension that a vocab tile is cut from. Its
@@ -57,6 +62,21 @@ MIN_ROWS_PER_DEVICE_PER_TILE = 64
 _LOW_ROWS_WARNED = set()
 
 logger = logging.getLogger(__name__)
+
+
+def _wrap_sparse_core_rs(fn, core_id: int, sample: jax.Array):
+  """Pins a collective (e.g. lm_head grad psum_scatter) to a TPU SparseCore when enabled on TPU."""
+  if core_id < 0 or jax.default_backend() != "tpu":
+    return fn
+  compute_on = getattr(getattr(jax, "experimental", None), "compute_on", None)
+  if compute_on is None or not hasattr(jax, "memory"):
+    return fn
+  return compute_on(
+      fn,
+      compute_type="tpu_sparsecore",
+      out_memory_spaces=jax.memory.Space.Device,
+      compiler_options={"sparse_core_config": {"core_ids": [int(core_id)]}},
+  )
 
 
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
@@ -814,7 +834,224 @@ def vocab_tiling_nnx_dual_loss(
       in_y_spec = jax.sharding.PartitionSpec(b_ax_spec, None)
       rep_spec = jax.sharding.PartitionSpec()
 
+      v_chunk = int(getattr(config, "vocab_tiling_vocab_chunk_size", 0) or 0)
+      use_3mm_chunked = bool(getattr(config, "vocab_tiling_3mm_chunked", False))
+      linear_ce_kernel = str(getattr(config, "vocab_tiling_linear_ce_kernel", "jax") or "jax").lower()
+      rs_sc_id = int(getattr(config, "vocab_tiling_rs_sparse_core_id", -1))
+      is_plain_lm_head = (
+          len(head_leaves) == 1
+          and head_leaves[0].ndim == 2
+          and head_leaves[0].shape[0] == h_m.shape[-1]
+          and not bool(getattr(config, "logits_via_embedding", False))
+          and hasattr(model, "lm_head")
+          and isinstance(model.lm_head, nnx.Linear)
+          and not bool(getattr(model.lm_head, "use_bias", False))
+      )
+      can_vocab_chunk = is_plain_lm_head and v_chunk > 0 and (head_leaves[0].shape[1] % v_chunk == 0)
+      can_3mm_chunked = (
+          is_plain_lm_head
+          and use_3mm_chunked
+          and h_m.shape == h_p.shape
+          and (v_chunk == 0 or head_leaves[0].shape[1] % v_chunk == 0)
+      )
+
       def _local_dual_body(h_m_loc, y_m_loc, s_m_loc, h_p_loc, y_p_loc, s_p_loc, *head_loc_leaves):
+        def _local_scan_3mm_unified():
+          """3-matmul unified Main+MTP linear CE: zero 4th matmul recompute, zero FP32 [TS, V] in HBM."""
+          b_l, sl_l, e_l = h_m_loc.shape
+          nt_each = config.num_vocab_tiling
+          ts_l = (b_l * sl_l) // nt_each
+          w_mat = head_loc_leaves[0]
+          v_tot = w_mat.shape[1]
+          eff_vc = v_chunk if (v_chunk > 0 and v_tot % v_chunk == 0) else v_tot
+          n_vc = v_tot // eff_vc
+
+          rh_all = jnp.concatenate(
+              [h_m_loc.reshape((nt_each, ts_l, e_l)), h_p_loc.reshape((nt_each, ts_l, e_l))], axis=0
+          )
+          ry_all = jnp.concatenate(
+              [y_m_loc.reshape((nt_each, ts_l)), y_p_loc.reshape((nt_each, ts_l))], axis=0
+          )
+          rs_all = jnp.concatenate(
+              [s_m_loc.reshape((nt_each, ts_l)), s_p_loc.reshape((nt_each, ts_l))], axis=0
+          )
+          is_main_tile = jnp.concatenate(
+              [jnp.ones((nt_each,), dtype=jnp.bool_), jnp.zeros((nt_each,), dtype=jnp.bool_)], axis=0
+          )
+          scale_tile = jnp.where(is_main_tile, wm_f32, wp_f32)
+          z_tile = jnp.where(
+              is_main_tile,
+              jnp.asarray(z_loss_multiplier, dtype=jnp.float32),
+              jnp.asarray(mtp_z_loss_multiplier, dtype=jnp.float32),
+          )
+          v_offs = jnp.arange(n_vc, dtype=ry_all.dtype) * eff_vc
+          v_rel = jnp.arange(eff_vc, dtype=ry_all.dtype)
+          use_pallas = (linear_ce_kernel == "pallas") and can_use_linear_ce_pallas(ts_l, e_l, v_tot)
+
+          def _body_3mm(acc, cd):
+            mx_acc, mz_acc, px_acc, pz_acc, gh_acc = acc
+            hc, yc, sc, is_m, sc_f32, z_coef = cd
+            hc_c = hc.astype(w_mat.dtype)
+            msk_f = (sc != 0).astype(jnp.float32)
+
+            if use_pallas:
+              logits_bf16, lse, tgt_fin = linear_ce_fwd_pallas(hc_c, w_mat, yc)
+              ce = lse - tgt_fin
+              z_term = z_coef * jax.lax.square(lse)
+              tx = jnp.sum((ce + z_term) * msk_f)
+              tz = jnp.sum(z_term * msk_f)
+              p_scale = msk_f * sc_f32 * (1.0 + 2.0 * z_coef * lse)
+              t_scale = msk_f * sc_f32
+              dh_c_f32, gh_new = linear_ce_bwd_pallas(hc_c, w_mat, logits_bf16, yc, lse, p_scale, t_scale, gh_acc)
+            else:
+              # 1) Single forward matmul -> compact BF16 logits [ts_l, V] (native FP32 MXU accum, zero convert-fusion).
+              logits_c = jnp.dot(hc_c, w_mat, preferred_element_type=jnp.float32).astype(hc_c.dtype)
+              logits_blks = jnp.transpose(logits_c.reshape((ts_l, n_vc, eff_vc)), (1, 0, 2))  # [n_vc, ts_l, eff_vc]
+
+              # 2) Pure-VPU V-chunked online softmax (never materializes FP32 [ts_l, V] in HBM!).
+              def _softmax_v(carry, xs):
+                m_c, l_c, tgt_c = carry
+                lg_v_bf16, v_lo = xs
+                lg_v = lg_v_bf16.astype(jnp.float32)
+                c_max = jnp.max(lg_v, axis=-1)
+                m_new = jnp.maximum(m_c, c_max)
+                l_new = l_c * jnp.exp(m_c - m_new) + jnp.sum(jnp.exp(lg_v - m_new[:, None]), axis=-1)
+                in_blk = (yc >= v_lo) & (yc < v_lo + eff_vc)
+                rel_y = jnp.where(in_blk, yc - v_lo, jnp.zeros_like(yc))
+                cand_tgt = jnp.take_along_axis(lg_v, rel_y[:, None], axis=-1).squeeze(-1)
+                tgt_new = jnp.where(in_blk, cand_tgt, tgt_c)
+                return (m_new, l_new, tgt_new), None
+
+              (m_fin, l_fin, tgt_fin), _ = jax.lax.scan(
+                  _softmax_v,
+                  (
+                      jnp.full((ts_l,), -jnp.inf, dtype=jnp.float32),
+                      jnp.zeros((ts_l,), dtype=jnp.float32),
+                      jnp.zeros((ts_l,), dtype=jnp.float32),
+                  ),
+                  (logits_blks, v_offs),
+              )
+              lse = m_fin + jnp.log(l_fin)
+              ce = lse - tgt_fin
+              z_term = z_coef * jax.lax.square(lse)
+              tx = jnp.sum((ce + z_term) * msk_f)
+              tz = jnp.sum(z_term * msk_f)
+
+              # 3) Pure-VPU V-chunked analytical d_logits -> compact BF16 [ts_l, V] (zero FP32 d_logits in HBM!).
+              p_scale = msk_f * sc_f32 * (1.0 + 2.0 * z_coef * lse)
+              t_scale = msk_f * sc_f32
+
+              def _dlogits_v(_, xs):
+                lg_v_bf16, v_lo = xs
+                lg_v = lg_v_bf16.astype(jnp.float32)
+                probs_v = jnp.exp(lg_v - lse[:, None])
+                is_tgt = (v_lo + v_rel)[None, :] == yc[:, None]
+                dl_v = probs_v * p_scale[:, None] - jnp.where(
+                    is_tgt, t_scale[:, None], jnp.zeros((), jnp.float32)
+                )
+                return None, dl_v.astype(hc_c.dtype)
+
+              _, dl_blks = jax.lax.scan(_dlogits_v, None, (logits_blks, v_offs))
+              dl_c = jnp.transpose(dl_blks, (1, 0, 2)).reshape((ts_l, v_tot))
+
+              # 4) Two full-V MXU-saturated GEMMs (zero 4th matmul, zero dynamic-update-slice!).
+              dh_c_f32 = jnp.dot(dl_c, w_mat.T, preferred_element_type=jnp.float32)
+              gh_new = gh_acc + jnp.dot(hc_c.T, dl_c, preferred_element_type=jnp.float32)
+
+            mx_acc = mx_acc + jnp.where(is_m, tx, jnp.zeros((), jnp.float32))
+            mz_acc = mz_acc + jnp.where(is_m, tz, jnp.zeros((), jnp.float32))
+            px_acc = px_acc + jnp.where(is_m, jnp.zeros((), jnp.float32), tx)
+            pz_acc = pz_acc + jnp.where(is_m, jnp.zeros((), jnp.float32), tz)
+            return (mx_acc, mz_acc, px_acc, pz_acc, gh_new), dh_c_f32.astype(hc.dtype)
+
+          init_gh = jnp.zeros((e_l, v_tot), dtype=jnp.float32)
+          (mx, mz, px, pz, gh_out), grad_rh_all = jax.lax.scan(
+              _body_3mm,
+              (
+                  jnp.zeros((), jnp.float32),
+                  jnp.zeros((), jnp.float32),
+                  jnp.zeros((), jnp.float32),
+                  jnp.zeros((), jnp.float32),
+                  init_gh,
+              ),
+              (rh_all, ry_all, rs_all, is_main_tile, scale_tile, z_tile),
+          )
+          dh_m_out = grad_rh_all[:nt_each].reshape((b_l, sl_l, e_l))
+          dh_p_out = grad_rh_all[nt_each:].reshape((b_l, sl_l, e_l))
+          return mx, mz, px, pz, (gh_out,), dh_m_out, dh_p_out
+
+        def _local_scan_vocab_chunked(init_gh_blocks, h_l, y_l, s_l, scale_f32, z_mult):
+          """2D online-softmax linear CE: never materializes full [ts_l, V] FP32 logits in HBM."""
+          b_l, sl_l, e_l = h_l.shape
+          ts_l = (b_l * sl_l) // config.num_vocab_tiling
+          rh_l = h_l.reshape((config.num_vocab_tiling, ts_l, e_l))
+          ry_l = y_l.reshape((config.num_vocab_tiling, ts_l))
+          rs_l = s_l.reshape((config.num_vocab_tiling, ts_l))
+          w_mat = head_loc_leaves[0]
+          v_tot = w_mat.shape[1]
+          n_vc = v_tot // v_chunk
+          w_blocks = jnp.transpose(w_mat.reshape((e_l, n_vc, v_chunk)), (1, 0, 2))  # [n_vc, E, v_chunk]
+          z_coef = float(z_mult)
+          v_offs = jnp.arange(n_vc, dtype=y_l.dtype) * v_chunk
+          v_rel = jnp.arange(v_chunk, dtype=y_l.dtype)
+
+          def _body_2d(acc, cd):
+            lx, lz, gh_blk_acc = acc
+            hc, yc, sc = cd
+            hc_c = hc.astype(w_mat.dtype)
+
+            # Pass 1: Online softmax over V_blk chunks (native FP32 MXU accum kills convert_bitcast_fusion!).
+            def _fwd_v(carry, xs):
+              m_c, l_c, tgt_c = carry
+              w_v, v_lo = xs
+              logits_v = jnp.dot(hc_c, w_v, preferred_element_type=jnp.float32)
+              c_max = jnp.max(logits_v, axis=-1)
+              m_new = jnp.maximum(m_c, c_max)
+              l_new = l_c * jnp.exp(m_c - m_new) + jnp.sum(jnp.exp(logits_v - m_new[:, None]), axis=-1)
+              in_blk = (yc >= v_lo) & (yc < v_lo + v_chunk)
+              rel_y = jnp.where(in_blk, yc - v_lo, jnp.zeros_like(yc))
+              cand_tgt = jnp.take_along_axis(logits_v, rel_y[:, None], axis=-1).squeeze(-1)
+              tgt_new = jnp.where(in_blk, cand_tgt, tgt_c)
+              return (m_new, l_new, tgt_new), None
+
+            init_m = jnp.full((ts_l,), -jnp.inf, dtype=jnp.float32)
+            init_l = jnp.zeros((ts_l,), dtype=jnp.float32)
+            init_tgt = jnp.zeros((ts_l,), dtype=jnp.float32)
+            (m_fin, l_fin, tgt_fin), _ = jax.lax.scan(_fwd_v, (init_m, init_l, init_tgt), (w_blocks, v_offs))
+            lse = m_fin + jnp.log(l_fin)
+            msk_f = (sc != 0).astype(jnp.float32)
+            ce = lse - tgt_fin
+            z_term = z_coef * jax.lax.square(lse)
+            mx = jnp.sum((ce + z_term) * msk_f)
+            mz = jnp.sum(z_term * msk_f)
+
+            # Pass 2: Analytical zero-scatter backward over V_blk chunks.
+            p_scale = msk_f * scale_f32 * (1.0 + 2.0 * z_coef * lse)
+            t_scale = msk_f * scale_f32
+
+            def _bwd_v(dh_acc, xs):
+              w_v, gh_v, v_lo = xs
+              logits_v = jnp.dot(hc_c, w_v, preferred_element_type=jnp.float32)
+              probs_v = jnp.exp(logits_v - lse[:, None])
+              is_tgt = (v_lo + v_rel)[None, :] == yc[:, None]
+              d_logits_v = probs_v * p_scale[:, None] - jnp.where(
+                  is_tgt, t_scale[:, None], jnp.zeros((), jnp.float32)
+              )
+              dl_c = d_logits_v.astype(hc_c.dtype)
+              dh_new = dh_acc + jnp.dot(dl_c, w_v.T, preferred_element_type=jnp.float32)
+              gh_v_new = gh_v + jnp.dot(hc_c.T, dl_c, preferred_element_type=jnp.float32)
+              return dh_new, gh_v_new
+
+            dh_c_f32, gh_blk_new = jax.lax.scan(
+                _bwd_v, jnp.zeros((ts_l, e_l), dtype=jnp.float32), (w_blocks, gh_blk_acc, v_offs)
+            )
+            return (lx + mx, lz + mz, gh_blk_new), dh_c_f32.astype(hc.dtype)
+
+          (lx, lz, gh_blk_out), grad_rh_l = jax.lax.scan(
+              _body_2d, (jnp.zeros((), jnp.float32), jnp.zeros((), jnp.float32), init_gh_blocks), (rh_l, ry_l, rs_l)
+          )
+          return lx, lz, gh_blk_out, grad_rh_l.reshape((b_l, sl_l, e_l))
+
         def _local_scan(init_gh_l, h_l, y_l, s_l, scale_f32, z_mult):
           b_l, sl_l, e_l = h_l.shape
           ts_l = (b_l * sl_l) // config.num_vocab_tiling
@@ -844,11 +1081,25 @@ def vocab_tiling_nnx_dual_loss(
           )
           return lx, lz, gh_out, grad_rh_l.reshape((b_l, sl_l, e_l))
 
-        init_gh_l = tuple(jnp.zeros_like(p, dtype=jnp.float32) for p in head_loc_leaves)
-        m_x_l, m_z_l, gh_mid_l, dh_m_l = _local_scan(init_gh_l, h_m_loc, y_m_loc, s_m_loc, wm_f32, z_loss_multiplier)
-        p_x_l, p_z_l, gh_tot_l, dh_p_l = _local_scan(
-            gh_mid_l, h_p_loc, y_p_loc, s_p_loc, wp_f32, mtp_z_loss_multiplier
-        )
+        if can_3mm_chunked:
+          m_x_l, m_z_l, p_x_l, p_z_l, gh_tot_l, dh_m_l, dh_p_l = _local_scan_3mm_unified()
+        elif can_vocab_chunk:
+          e_dim, v_tot = head_loc_leaves[0].shape
+          n_vc = v_tot // v_chunk
+          init_gh_blk = jnp.zeros((n_vc, e_dim, v_chunk), dtype=jnp.float32)
+          m_x_l, m_z_l, gh_mid_blk, dh_m_l = _local_scan_vocab_chunked(
+              init_gh_blk, h_m_loc, y_m_loc, s_m_loc, wm_f32, z_loss_multiplier
+          )
+          p_x_l, p_z_l, gh_tot_blk, dh_p_l = _local_scan_vocab_chunked(
+              gh_mid_blk, h_p_loc, y_p_loc, s_p_loc, wp_f32, mtp_z_loss_multiplier
+          )
+          gh_tot_l = (jnp.transpose(gh_tot_blk, (1, 0, 2)).reshape((e_dim, v_tot)),)
+        else:
+          init_gh_l = tuple(jnp.zeros_like(p, dtype=jnp.float32) for p in head_loc_leaves)
+          m_x_l, m_z_l, gh_mid_l, dh_m_l = _local_scan(init_gh_l, h_m_loc, y_m_loc, s_m_loc, wm_f32, z_loss_multiplier)
+          p_x_l, p_z_l, gh_tot_l, dh_p_l = _local_scan(
+              gh_mid_l, h_p_loc, y_p_loc, s_p_loc, wp_f32, mtp_z_loss_multiplier
+          )
         m_x_g, m_z_g, p_x_g, p_z_g = jax.lax.psum((m_x_l, m_z_l, p_x_l, p_z_l), batch_axes)
 
         reduced_gh = []
@@ -859,8 +1110,12 @@ def vocab_tiling_nnx_dual_loss(
             if d_axes and g_l.shape[d] % math.prod(int(mesh.shape[a]) for a in d_axes) == 0:
               rem_axes = tuple(ax for ax in batch_axes if ax not in d_axes)
               g_red = jax.lax.psum(g_l, rem_axes) if rem_axes else g_l
-              g_red = jax.lax.psum_scatter(g_red, d_axes, scatter_dimension=d, tiled=True)
-              reduced_gh.append(g_red)
+              rs_fn = _wrap_sparse_core_rs(
+                  lambda g, _ax=d_axes, _d=d: jax.lax.psum_scatter(g, _ax, scatter_dimension=_d, tiled=True),
+                  rs_sc_id,
+                  g_red,
+              )
+              reduced_gh.append(rs_fn(g_red))
               scattered = True
               break
           if not scattered:

@@ -105,6 +105,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   ple_seed: int = Field(1234)
   ple_routed_lookup: bool = False
   moe_lean_bf16_expert_out: bool = Field(False)
+  ple_routed_capacity_factor: float = 2.0
+  ple_use_ragged_a2a: bool = False
   eos_token_id: int = Field(248044, ge=0)
 
   # Multi-Token Prediction (MTP)
@@ -241,6 +243,8 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "ple_seed": "ple_seed",
       "ple_routed_lookup": "ple_routed_lookup",
       "moe_lean_bf16_expert_out": "moe_lean_bf16_expert_out",
+      "ple_routed_capacity_factor": "ple_routed_capacity_factor",
+      "ple_use_ragged_a2a": "ple_use_ragged_a2a",
       "ple_eos_token_id": "eos_token_id",
       "mtp_num_layers": "num_nextn_predict_layers",
       "mtp_loss_scaling_factor": "mtp_loss_scaling_factor",
