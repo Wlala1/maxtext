@@ -1257,6 +1257,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       conv_boundary_elementwise: bool = False,
       two_phase: bool = False,
       fuse_shared_projections: bool = False,
+      fuse_gdn_z: bool = False,
       rmsnorm_gated_kernel: str = "jax",
       rngs: nnx.Rngs,
   ):
@@ -1264,6 +1265,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     self.conv_boundary_elementwise = conv_boundary_elementwise
     self.two_phase = two_phase
     self.fuse_shared_projections = bool(fuse_shared_projections)
+    self.fuse_gdn_z = bool(fuse_gdn_z)
     if kernel not in ("jax", "tokamax_gdn"):
       raise ValueError(f"Expected kernel in ('jax', 'tokamax_gdn'), got {kernel!r}.")
     self.tokamax_two_pass_bf16 = tokamax_two_pass_bf16
@@ -1370,25 +1372,28 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     if eff_seg is not None:
       hidden_states = jnp.where((eff_seg != 0)[:, :, None], hidden_states, 0)
 
+    z_fused: jax.Array | None = None
     if self.fuse_shared_projections:
       dt = self.dtype
       x_c = hidden_states.astype(dt)
-      w_qkv_ba = jnp.concatenate(
-          [
-              self.in_proj_qkv.kernel[...].astype(dt),
-              self.in_proj_b.kernel[...].astype(dt),
-              self.in_proj_a.kernel[...].astype(dt),
-          ],
-          axis=1,
-      )
+      w_parts = [
+          self.in_proj_qkv.kernel[...].astype(dt),
+          self.in_proj_b.kernel[...].astype(dt),
+          self.in_proj_a.kernel[...].astype(dt),
+      ]
+      if self.fuse_gdn_z:
+        w_parts.append(self.in_proj_z.kernel[...].astype(dt))
+      w_qkv_ba = jnp.concatenate(w_parts, axis=1)
       # Tag the fused projection output itself (not just the qkv slice!) so `qkv_proj=device`
-      # skips recomputing the entire GEMM + AG in backward for beta/a too.
+      # skips recomputing the entire GEMM + AG in backward for beta/a (and z when fused).
       qkv_ba = checkpoint_name(jnp.dot(x_c, w_qkv_ba), "qkv_proj")
       c_dim = self.in_proj_qkv.out_features
       hv = self.num_v_heads
       qkv = qkv_ba[..., :c_dim]
       beta_logits_fused = qkv_ba[..., c_dim : c_dim + hv]
-      a_raw_fused = qkv_ba[..., c_dim + hv :]
+      a_raw_fused = qkv_ba[..., c_dim + hv : c_dim + 2 * hv]
+      if self.fuse_gdn_z:
+        z_fused = qkv_ba[..., c_dim + 2 * hv :].reshape(b, s, self.num_v_heads, self.head_v_dim)
     else:
       qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
       beta_logits_fused = None
@@ -1428,8 +1433,12 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           sharding=self.sharding,
       )
       last_state = None
-      # Defer in_proj_z past GDN recurrence so z (352 MiB @ B=7) is not held live across GDN.
-      z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
+      # Reuse fused z when qwen38_fuse_gdn_z=True; otherwise defer in_proj_z past GDN recurrence.
+      z = (
+          z_fused
+          if z_fused is not None
+          else self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
+      )
       core_attn_out = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
       out = checkpoint_name(self.out_proj(core_attn_out), "out_proj")
       return (out, last_state) if output_final_state else out
@@ -1474,7 +1483,11 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       mixed_qkv = jax.nn.silu(conv_out.astype(jnp.float32)).astype(self.dtype)
     else:
       mixed_qkv = jax.nn.silu(self.conv1d(qkv))
-    z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
+    z = (
+        z_fused
+        if z_fused is not None
+        else self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
+    )
 
     beta_logits = beta_logits_fused if beta_logits_fused is not None else self.in_proj_b(hidden_states)
     beta = jax.nn.sigmoid(beta_logits)
@@ -3513,6 +3526,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           conv_boundary_elementwise=bool(getattr(c, "gdn_conv_boundary_elementwise", False)),
           two_phase=bool(c.gdn_two_phase),
           fuse_shared_projections=bool(getattr(c, "qwen38_fuse_shared_projections", False)),
+          fuse_gdn_z=bool(getattr(c, "qwen38_fuse_gdn_z", False)),
           rmsnorm_gated_kernel=str(getattr(c, "gdn_rmsnorm_gated_kernel", "jax")),
       )
     else:
@@ -4427,6 +4441,7 @@ class Qwen3_8Decoder(nnx.Module):
     self.scan_remat_prevent_cse = bool(getattr(c, "qwen38_scan_remat_prevent_cse", True))
     self.peeled_remat_prevent_cse = bool(getattr(c, "qwen38_peeled_remat_prevent_cse", True))
     self.unroll_single_scan_cycle = bool(getattr(c, "qwen38_unroll_single_scan_cycle", False))
+    self.gather_embed_table = bool(getattr(c, "qwen38_gather_embed_table", False))
     if self.scan_layers:
       if int(config.inhomogeneous_layer_cycle_interval) != 4:
         raise ValueError(
@@ -4471,7 +4486,16 @@ class Qwen3_8Decoder(nnx.Module):
     tok = decoder_input_tokens
     pos, cmask = _positions_and_conv_mask(tok, decoder_positions, decoder_segment_ids)
     pids = tok if cmask is None else jnp.where(cmask.astype(jnp.bool_), tok, self.eos_token_id)
-    tok_emb = shard_batch(pin_hidden_minor_layout(self.token_embedder(tok)), self.sharding, "token_embeds")
+    if self.gather_embed_table:
+      amb_mesh = jax.sharding.get_abstract_mesh()
+      w_emb = self.token_embedder.embedding[...].astype(self.dtype)
+      if not amb_mesh.empty and amb_mesh.size > 1:
+        w_emb = jax.lax.with_sharding_constraint(
+            w_emb, jax.sharding.NamedSharding(amb_mesh, jax.sharding.PartitionSpec(None, None))
+        )
+      tok_emb = shard_batch(pin_hidden_minor_layout(jnp.take(w_emb, tok, axis=0)), self.sharding, "token_embeds")
+    else:
+      tok_emb = shard_batch(pin_hidden_minor_layout(self.token_embedder(tok)), self.sharding, "token_embeds")
     h, aux_list = (
         init_hyper_connection_streams(tok_emb, hc_count=self.hc_count, sharding=self.sharding),
         [],

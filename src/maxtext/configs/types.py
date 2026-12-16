@@ -3396,6 +3396,20 @@ class Qwen3_8FlashNext(BaseModel):
           " cutting ~19 GB/step HBM traffic across 6 GDN layers)."
       ),
   )
+  qwen38_fuse_gdn_z: bool = Field(
+      False,
+      description=(
+          "Opt-in (default OFF; best for 8L with spare HBM): fuse GDN in_proj_z into w_qkv_ba_z when"
+          " qwen38_fuse_shared_projections=True, eliminating 6 fwd + 6 remat GEMMs and 12 AGs."
+      ),
+  )
+  qwen38_gather_embed_table: bool = Field(
+      False,
+      description=(
+          "Opt-in (default OFF): explicitly all-gather token_embedder in compute dtype (1.27 GB BF16) before"
+          " local lookup instead of full-batch 4.70 GB All-Reduce + 4.70 GB bwd AG."
+      ),
+  )
 
 
 class KimiK3(BaseModel):
